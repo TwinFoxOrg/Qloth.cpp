@@ -1,0 +1,2543 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 037c716..1abb3d0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2250,6 +2250,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        std::vector<float> cum_p(n_seq, 1.0f);
++
++        // qloth confidence-extended MTP drafting (opt-in via QLOTH_SPEC_P_EXTEND > 0):
++        // when top-1 probability stays very high, extend past base params.n_max up to extend_max.
++        float p_extend = 0.0f;
++        float p_cum_min = 0.40f;
++        int32_t extend_max = 8;
++        if (const char * env = getenv("QLOTH_SPEC_P_EXTEND"); env != nullptr && env[0] != '\0') {
++            p_extend = std::strtof(env, nullptr);
++        }
++        if (const char * env = getenv("QLOTH_SPEC_P_CUM_MIN"); env != nullptr && env[0] != '\0') {
++            p_cum_min = std::strtof(env, nullptr);
++        }
++        if (const char * env = getenv("QLOTH_SPEC_EXTEND_MAX"); env != nullptr && env[0] != '\0') {
++            extend_max = (int32_t) std::strtol(env, nullptr, 10);
++        }
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2350,12 +2366,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 auto & result = *dp.result;
+ 
+                 result.push_back(id);
++                cum_p[seq_id] *= cur_p->data[0].p;
+ 
+                 if (dp.result_q) {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
++                const int32_t cur_sz = (int32_t) result.size();
++                const int32_t max_ext = std::max(params.n_max, extend_max);
++                const int32_t hard_cap = dp.n_max > 0 ? std::min(max_ext, dp.n_max) : max_ext;
++                const bool can_extend = p_extend > 0.0f && cur_sz < hard_cap &&
++                    cur_p->data[0].p >= p_extend && cum_p[seq_id] >= p_cum_min;
++
++                if ((cur_sz >= params.n_max && !can_extend) || (dp.n_max > 0 && cur_sz >= dp.n_max)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2560,18 +2583,28 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+     // shared across all sequences
+     common_ngram_mod mod;
+ 
++    // qloth multi-scale n-gram cascade (opt-in via QLOTH_NGRAM_SHORT_MATCH >= 4)
++    std::unique_ptr<common_ngram_mod> mod_short;
++    int32_t short_match = 0;
++    int32_t short_min   = 5;
++    int32_t short_max   = 16;
++
+     // enable trace logging if LLAMA_TRACE is set
+     const bool verbose;
+ 
+     struct seq_info {
+         // the last position in the prompt that was added to the ngram container
+         size_t i_last = 0;
++        size_t i_last_short = 0;
+ 
+         // length of the last drafted n-gram (number of tokens returned by draft)
+         size_t n_draft_last = 0;
++        bool last_was_short = false;
+ 
+         // consecutive accept rounds with low acceptance fraction (< 0.5)
+         int n_low = 0;
++        int short_low = 0;
++        int short_cooldown = 0;
+     };
+ 
+     std::vector<seq_info> sinfos;
+@@ -2585,9 +2618,23 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
+         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
+ 
++        if (const char * env = std::getenv("QLOTH_NGRAM_SHORT_MATCH"); env != nullptr && env[0] != '\0') {
++            short_match = (int32_t) std::strtol(env, nullptr, 10);
++        }
++        if (const char * env = std::getenv("QLOTH_NGRAM_SHORT_MIN"); env != nullptr && env[0] != '\0') {
++            short_min = (int32_t) std::strtol(env, nullptr, 10);
++        }
++        if (const char * env = std::getenv("QLOTH_NGRAM_SHORT_MAX"); env != nullptr && env[0] != '\0') {
++            short_max = (int32_t) std::strtol(env, nullptr, 10);
++        }
++        if (short_match >= 4 && short_match < this->params.n_match && short_min >= 2 && short_max >= short_min) {
++            mod_short = std::make_unique<common_ngram_mod>(short_match, 2*1024*1024);
++        }
++
+         SPC_TRC("%s", "adding speculative implementation 'ngram-mod'\n");
+-        SPC_TRC("- n_match=%d, n_max=%d, n_min=%d\n",
+-                this->params.n_match, this->params.n_max, this->params.n_min);
++        SPC_TRC("- n_match=%d, n_max=%d, n_min=%d, short_cascade=%d(%d..%d)\n",
++                this->params.n_match, this->params.n_max, this->params.n_min,
++                mod_short ? short_match : 0, short_min, short_max);
+         SPC_TRC("- mod size=%zu (%.3f MB)\n",
+                 mod.size(), (float)(mod.size_bytes())/1024/1024);
+ 
+@@ -2603,19 +2650,34 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         auto & sinfo = sinfos[seq_id];
+ 
+         sinfo.i_last = 0;
++        sinfo.i_last_short = 0;
+         sinfo.n_draft_last = 0;
++        sinfo.last_was_short = false;
++        sinfo.short_low = 0;
++        sinfo.short_cooldown = 0;
+ 
+         const size_t n = mod.get_n();
+-        if (prompt.size() < n) {
+-            return;
++        if (prompt.size() >= n) {
++            for (size_t i = 0; i < prompt.size() - n; ++i) {
++                mod.add(prompt.data() + i);
++            }
++            sinfo.i_last = prompt.size() - n;
+         }
+ 
+-        for (size_t i = 0; i < prompt.size() - n; ++i) {
+-            mod.add(prompt.data() + i);
++        if (mod_short) {
++            const size_t ns = mod_short->get_n();
++            if (prompt.size() >= ns) {
++                for (size_t i = 0; i < prompt.size() - ns; ++i) {
++                    mod_short->add(prompt.data() + i);
++                }
++                sinfo.i_last_short = prompt.size() - ns;
++            }
++            if ((double) mod_short->get_used() / (double) mod_short->size() > 0.25) {
++                mod_short->reset();
++                sinfo.i_last_short = 0;
++            }
+         }
+ 
+-        sinfo.i_last = prompt.size() - n;
+-
+         const double f = (double)mod.get_used() / (double)mod.size();
+         SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f)\n", mod.get_used(), mod.size(), f);
+ 
+@@ -2636,51 +2698,69 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         const auto & prompt = *dparams.prompt;
+ 
+         sinfo.n_draft_last = 0;
++        sinfo.last_was_short = false;
+ 
+         const size_t cur_len = prompt.size();
+-        if (cur_len < mod.get_n()) {
+-            return;
+-        }
+-
+-        const size_t n = mod.get_n();
+ 
+-        // add new ngrams promptly so freshly generated patterns are immediately draftable
+-        if (cur_len > n && sinfo.i_last < cur_len - n) {
+-            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
+-                mod.add(prompt.data() + i);
++        auto try_mod = [&](common_ngram_mod & tbl, size_t & i_last, int32_t n_min_cur, int32_t n_max_cur) -> bool {
++            const size_t n = tbl.get_n();
++            if (cur_len < n) {
++                return false;
+             }
++            if (cur_len > n && i_last < cur_len - n) {
++                for (size_t i = i_last; i < cur_len - n; ++i) {
++                    tbl.add(prompt.data() + i);
++                }
++                i_last = cur_len - n;
++            }
++            result.resize(n + n_max_cur);
++            for (size_t i = 0; i < n - 1; ++i) {
++                result[i] = prompt.at(cur_len - n + 1 + i);
++            }
++            result[n - 1] = dparams.id_last;
+ 
+-            sinfo.i_last = cur_len - n;
+-        }
++            for (int i = 0; i < n_max_cur; ++i) {
++                const llama_token token = tbl.get(result.data() + i);
++                if (token == common_ngram_mod::EMPTY) {
++                    if (i < n_min_cur) {
++                        result.clear();
++                        return false;
++                    }
++                    result.resize(n + i);
++                    break;
++                }
++                result[n + i] = token;
++            }
++            for (size_t i = 0; n + i < result.size(); ++i) {
++                result[i] = result[n + i];
++            }
++            result.resize(result.size() - n);
++            return !result.empty();
++        };
+ 
+-        result.resize(n + params.n_max);
+-        for (size_t i = 0; i < n - 1; ++i) {
+-            result[i] = prompt.at(cur_len - n + 1 + i);
++        if (try_mod(mod, sinfo.i_last, params.n_min, params.n_max)) {
++            sinfo.n_draft_last = result.size();
++            sinfo.last_was_short = false;
++            return;
+         }
+-        result[n - 1] = dparams.id_last;
+ 
+-        for (int i = 0; i < params.n_max; ++i) {
+-            const llama_token token = mod.get(result.data() + i);
+-            if (token == common_ngram_mod::EMPTY) {
+-                if (i < params.n_min) {
+-                    result.clear();
+-                    return;
++        if (mod_short) {
++            if (sinfo.short_cooldown > 0) {
++                sinfo.short_cooldown--;
++                const size_t ns = mod_short->get_n();
++                if (cur_len > ns && sinfo.i_last_short < cur_len - ns) {
++                    for (size_t i = sinfo.i_last_short; i < cur_len - ns; ++i) {
++                        mod_short->add(prompt.data() + i);
++                    }
++                    sinfo.i_last_short = cur_len - ns;
+                 }
+-
+-                result.resize(n + i);
+-                break;
++                return;
++            }
++            if (try_mod(*mod_short, sinfo.i_last_short, short_min, short_max)) {
++                sinfo.n_draft_last = result.size();
++                sinfo.last_was_short = true;
+             }
+-            result[n + i] = token;
+-        }
+-
+-        // only return the m tokens that were drafted
+-        for (size_t i = 0; n + i < result.size(); ++i) {
+-            result[i] = result[n + i];
+         }
+-        result.resize(result.size() - n);
+-
+-        // store length of drafted n-gram for later acceptance analysis
+-        sinfo.n_draft_last = result.size();
+     }
+ 
+     bool process(const common_batch & /*batch*/) override {
+@@ -2711,6 +2791,22 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         // compute acceptance fraction if we have a recorded draft length
+         if (sinfo.n_draft_last > 0) {
+             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
++            if (sinfo.last_was_short) {
++                if (f_acc < 0.35) {
++                    sinfo.short_low++;
++                    if (sinfo.short_low >= 3) {
++                        if (mod_short) {
++                            mod_short->reset();
++                        }
++                        sinfo.short_low = 0;
++                        sinfo.i_last_short = 0;
++                        sinfo.short_cooldown = 16;
++                    }
++                } else {
++                    sinfo.short_low = 0;
++                }
++                return;
++            }
+             if (f_acc < 0.25) {
+                 sinfo.n_low++;
+                 if (sinfo.n_low >= 5) {
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81ee..a8ad2f1 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -42,6 +42,18 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+ 
++// qloth elastic CUDA VMM buffer API (demand-paged KV & shrinkable/expandable MoE cache)
++GGML_BACKEND_API int                   ggml_backend_cuda_device_from_buft(ggml_backend_buffer_type_t buft);
++GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_vmm_alloc_buffer(int device, size_t virtual_size, size_t initial_commit_size, size_t chunk_size);
++GGML_BACKEND_API bool                  ggml_backend_cuda_vmm_is_vmm(ggml_backend_buffer_t buffer);
++GGML_BACKEND_API bool                  ggml_backend_cuda_vmm_ensure_committed(ggml_backend_buffer_t buffer, size_t required_bytes);
++GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_shrink(ggml_backend_buffer_t buffer, size_t target_bytes);
++GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_committed_size(ggml_backend_buffer_t buffer);
++
++// qloth dual-stream async H2D MoE upload API (overlaps expert DMA with Shared FFN compute)
++GGML_BACKEND_API bool ggml_backend_cuda_moe_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
++GGML_BACKEND_API void ggml_backend_cuda_moe_copy_mark_done(ggml_backend_t backend);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index c9f212f..fcb2a65 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -928,6 +928,172 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+     }
+ };
+ 
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, half2> {
++    static __device__ __forceinline__ void load(
++            const block_q4_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
++            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
++        static_assert(J % QK4_0 == 0, "bad J for q4_0");
++        GGML_UNUSED(indices);
++
++        constexpr int nthreads = nwarps * warp_size;
++        const int tid = threadIdx.y * warp_size + threadIdx.x;
++        const int n_blocks = D2 / (QK4_0 / 2); // 1 block_q4_0 = 32 elements = 16 half2
++        const int total_blocks = I * n_blocks;
++        const __align__(16) half2 zero4[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
++
++        for (int bi = tid; bi < total_blocks; bi += nthreads) {
++            const int i = bi / n_blocks;
++            const int b = bi % n_blocks;
++
++            bool is_valid = true;
++            int64_t i_KV = 0;
++            if constexpr (use_sparse) {
++                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
++                if (index >= 0) {
++                    i_KV = index;
++                } else {
++                    is_valid = false;
++                }
++            } else if (!oob_check || i < i_sup) {
++                if constexpr (KV_indirection) {
++                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
++                } else {
++                    i_KV = k_VKQ_0 + i;
++                }
++            } else {
++                is_valid = false;
++            }
++
++            if (!is_valid) {
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    const int k_h2 = b * 16 + c * 4;
++                    half2 * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k_h2, i);
++                    } else {
++                        dst = tile_KV + i * stride_tile + k_h2;
++                    }
++                    ggml_cuda_memcpy_1<16>(dst, zero4);
++                }
++                continue;
++            }
++
++            const block_q4_0 * blk = KV + i_KV * stride_KV + b;
++            const half2 d2 = __half2half2(blk->d);
++            uint32_t q4[4];
++            ggml_cuda_memcpy_1<16, 2>(q4, blk->qs);
++
++#pragma unroll
++            for (int half_idx = 0; half_idx < 2; ++half_idx) {
++                const int shift = 4 * half_idx;
++#pragma unroll
++                for (int chunk = 0; chunk < 2; ++chunk) {
++                    const uint32_t v0 = __vsub4((q4[2 * chunk + 0] >> shift) & 0x0F0F0F0Fu, 0x08080808u);
++                    const uint32_t v1 = __vsub4((q4[2 * chunk + 1] >> shift) & 0x0F0F0F0Fu, 0x08080808u);
++                    const int8_t * s0 = (const int8_t *) &v0;
++                    const int8_t * s1 = (const int8_t *) &v1;
++                    __align__(16) half2 out[4];
++                    out[0] = d2 * make_half2(s0[0], s0[1]);
++                    out[1] = d2 * make_half2(s0[2], s0[3]);
++                    out[2] = d2 * make_half2(s1[0], s1[1]);
++                    out[3] = d2 * make_half2(s1[2], s1[3]);
++
++                    const int k_h2 = b * 16 + half_idx * 8 + chunk * 4;
++                    half2 * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k_h2, i);
++                    } else {
++                        dst = tile_KV + i * stride_tile + k_h2;
++                    }
++                    ggml_cuda_memcpy_1<16>(dst, out);
++                }
++            }
++        }
++    }
++};
++
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> {
++    static __device__ __forceinline__ void load(
++            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
++            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
++        static_assert(J % QK8_0 == 0, "bad J for q8_0");
++        GGML_UNUSED(indices);
++
++        constexpr int nthreads = nwarps * warp_size;
++        const int tid = threadIdx.y * warp_size + threadIdx.x;
++        const int n_blocks = D2 / (QK8_0 / 2); // 1 block_q8_0 = 32 elements = 16 half2
++        const int total_blocks = I * n_blocks;
++        const __align__(16) half2 zero4[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
++
++        for (int bi = tid; bi < total_blocks; bi += nthreads) {
++            const int i = bi / n_blocks;
++            const int b = bi % n_blocks;
++
++            bool is_valid = true;
++            int64_t i_KV = 0;
++            if constexpr (use_sparse) {
++                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
++                if (index >= 0) {
++                    i_KV = index;
++                } else {
++                    is_valid = false;
++                }
++            } else if (!oob_check || i < i_sup) {
++                if constexpr (KV_indirection) {
++                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
++                } else {
++                    i_KV = k_VKQ_0 + i;
++                }
++            } else {
++                is_valid = false;
++            }
++
++            if (!is_valid) {
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    const int k_h2 = b * 16 + c * 4;
++                    half2 * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k_h2, i);
++                    } else {
++                        dst = tile_KV + i * stride_tile + k_h2;
++                    }
++                    ggml_cuda_memcpy_1<16>(dst, zero4);
++                }
++                continue;
++            }
++
++            const block_q8_0 * blk = KV + i_KV * stride_KV + b;
++            const half2 d2 = __half2half2(blk->d);
++
++#pragma unroll
++            for (int chunk = 0; chunk < 4; ++chunk) {
++                int8_t s[8];
++                ggml_cuda_memcpy_1<8, 2>(s, blk->qs + chunk * 8);
++                __align__(16) half2 out[4];
++                out[0] = d2 * make_half2(s[0], s[1]);
++                out[1] = d2 * make_half2(s[2], s[3]);
++                out[2] = d2 * make_half2(s[4], s[5]);
++                out[3] = d2 * make_half2(s[6], s[7]);
++
++                const int k_h2 = b * 16 + chunk * 4;
++                half2 * dst;
++                if constexpr (use_swizzle) {
++                    dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k_h2, i);
++                } else {
++                    dst = tile_KV + i * stride_tile + k_h2;
++                }
++                ggml_cuda_memcpy_1<16>(dst, out);
++            }
++        }
++    }
++};
++
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+ static __device__ __forceinline__ void flash_attn_load_tile(
+         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
+@@ -941,11 +1107,29 @@ template <ggml_type type>
+ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
+     if constexpr (type == GGML_TYPE_F16) {
+         return half2{};
++    } else if constexpr (type == GGML_TYPE_Q4_0) {
++        return block_q4_0{};
++    } else if constexpr (type == GGML_TYPE_Q8_0) {
++        return block_q8_0{};
+     } else {
+         static_assert(type == -1, "bad type");
+     }
+ }
+ 
++template <typename T_KV>
++static __device__ __forceinline__ int fattn_kv_ptr_offset_h2(const int k0_h2) {
++    if constexpr (std::is_same_v<T_KV, half2>) {
++        return k0_h2;
++    } else if constexpr (std::is_same_v<T_KV, block_q4_0>) {
++        return k0_h2 / (QK4_0 / 2);
++    } else if constexpr (std::is_same_v<T_KV, block_q8_0>) {
++        return k0_h2 / (QK8_0 / 2);
++    } else {
++        static_assert(sizeof(T_KV) == 0, "unsupported T_KV");
++        return 0;
++    }
++}
++
+ template <ggml_type type_K, int D, int nthreads>
+ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
+     if constexpr (type_K == GGML_TYPE_F16) {
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index df6d3a1..0f683cb 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -572,7 +572,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
+ #endif // defined(TURING_MMA_AVAILABLE)
+ 
+-    if constexpr (nstages > 1) {
++    if constexpr (nstages > 1 && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
+         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
+         static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi stage loading");
+@@ -596,13 +596,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     for (int k0_start = (DKQp/2-1) - (DKQp/2-1) % nbatch_K2; k0_start >= 0; k0_start -= nbatch_K2) {
+         const int k0_stop = k0_start + nbatch_K2 < DKQp/2 ? k0_start + nbatch_K2 : DKQp/2;
+ 
+-        if constexpr (nstages <= 1) {
++        if constexpr (nstages <= 1 || !std::is_same_v<T_K, half2>) {
+             const int k0_diff = min(k0_stop, DKQ/2) - k0_start; // Only load the real head size from global memory.
+-            constexpr bool use_cp_async = nstages == 1;
++            constexpr bool use_cp_async = (nstages == 1) && std::is_same_v<T_K, half2>;
+             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+-                (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+-            if (use_cp_async) {
++                (K_h2 + fattn_kv_ptr_offset_h2<T_K>(k0_start), tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
++            if constexpr (use_cp_async) {
+                 cp_async_wait_all();
++            } else if constexpr (nstages == 1 && !use_sparse) {
++                cp_async_wait_all(); // mask may have been loaded via cp.async
+             }
+             __syncthreads();
+         }
+@@ -924,7 +926,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         }
+     }
+ 
+-    if constexpr (nstages > 1) {
++    if constexpr (nstages > 1 && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
+         // Preload K tile for next iteration:
+@@ -948,13 +950,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
+         const int i0_stop = i0_start + 2*nbatch_V2;
+ 
+-        if constexpr (nstages <= 1) {
++        if constexpr (nstages <= 1 || !std::is_same_v<T_V, half2>) {
+             const int i0_diff = min(i0_stop, DV) - i0_start; // Only load the real head size from global memory.
+             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
+-                constexpr bool use_cp_async = nstages == 1;
++                constexpr bool use_cp_async = (nstages == 1) && std::is_same_v<T_V, half2>;
+                 flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+-                if (use_cp_async) {
++                    (V_h2 + fattn_kv_ptr_offset_h2<T_V>(i0_start/2), tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
++                if constexpr (use_cp_async) {
+                     cp_async_wait_all();
+                 }
+                 __syncthreads();
+@@ -2178,9 +2180,11 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+         }
+     }
+ 
+-    const bool async_kv_preload = nstages == 2 && !use_sparse;
++    const bool async_kv_preload = nstages == 2 && !use_sparse && (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16);
++    const bool need_f16_K = (type_K == GGML_TYPE_F16);
++    const bool need_f16_V = (type_V == GGML_TYPE_F16);
+     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
++        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, need_f16_K, need_f16_V, true, use_sparse, warp_size_host, async_kv_preload);
+ }
+ 
+ 
+@@ -2253,6 +2257,16 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++#if GGML_CUDA_FA_Q4_0_Q4_0
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
++#endif
++#if GGML_CUDA_FA_Q8_0_Q8_0
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
++#endif
+ 
+ // Mistral Small 4 (DKQ=320, DV=256), GQA=32-only build:
+ extern DECL_FATTN_MMA_F16_CASE(320, 256,  1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 343ad27..958ce44 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -434,7 +434,25 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+     }
+ }
+ 
++static bool ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(
++        const int64_t DKQ, const int64_t DV, const ggml_type type_K, const ggml_type type_V) {
++    if (DKQ == 640 && DV == 512) {
++        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
++            if (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
++                return true;
++            }
++        }
++        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
++            if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+ 
+@@ -445,6 +463,33 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+         }
+     }
+ 
++    if (K->ne[0] == 640 && V->ne[0] == 512) {
++        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
++            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
++                if (Q->ne[1] <= 1) {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
++                } else if (Q->ne[1] <= 2) {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 2, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
++                } else {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 4, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
++                }
++                return;
++            }
++        }
++        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
++            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
++                if (Q->ne[1] <= 1) {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++                } else if (Q->ne[1] <= 2) {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++                } else {
++                    ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++                }
++                return;
++            }
++        }
++    }
++
+     // Fallback: convert K and V to F16.
+     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+ }
+@@ -836,10 +881,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+     switch (kernel) {
+         case BEST_FATTN_KERNEL_TILE:
+-        case BEST_FATTN_KERNEL_MMA_F16:
+             need_f16_K = true;
+             need_f16_V = true;
+             break;
++        case BEST_FATTN_KERNEL_MMA_F16: {
++            const bool native_quant = ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(K->ne[0], V->ne[0], K->type, V->type);
++            need_f16_K = !native_quant;
++            need_f16_V = !native_quant;
++        } break;
+         case BEST_FATTN_KERNEL_VEC: {
+             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bae601..3981e33 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -991,6 +991,46 @@ static std::mutex ggml_cuda_lock;
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++// qloth dual-stream async H2D MoE state per CUDA context (kept local to ggml-cuda.cu to preserve common.cuh ABI)
++struct qloth_moe_stream_state {
++    cudaStream_t stream  = nullptr;
++    cudaEvent_t  event   = nullptr;
++    bool         pending = false;
++};
++static std::mutex g_qloth_moe_stream_mtx;
++static std::unordered_map<const ggml_backend_cuda_context *, qloth_moe_stream_state> g_qloth_moe_streams;
++
++static qloth_moe_stream_state * qloth_get_moe_stream(const ggml_backend_cuda_context * ctx, bool create) {
++    std::lock_guard<std::mutex> lock(g_qloth_moe_stream_mtx);
++    auto it = g_qloth_moe_streams.find(ctx);
++    if (it != g_qloth_moe_streams.end()) {
++        return &it->second;
++    }
++    if (!create) {
++        return nullptr;
++    }
++    return &g_qloth_moe_streams[ctx];
++}
++
++static void qloth_destroy_moe_stream(const ggml_backend_cuda_context * ctx) {
++    qloth_moe_stream_state st;
++    {
++        std::lock_guard<std::mutex> lock(g_qloth_moe_stream_mtx);
++        auto it = g_qloth_moe_streams.find(ctx);
++        if (it == g_qloth_moe_streams.end()) {
++            return;
++        }
++        st = it->second;
++        g_qloth_moe_streams.erase(it);
++    }
++    if (st.event != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(st.event));
++    }
++    if (st.stream != nullptr) {
++        CUDA_CHECK(cudaStreamDestroy(st.stream));
++    }
++}
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+@@ -998,6 +1038,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    qloth_destroy_moe_stream(this);
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -1026,16 +1067,136 @@ struct ggml_backend_cuda_buffer_context {
+     void * dev_ptr = nullptr;
+     std::string name;
+ 
++    // qloth elastic CUDA VMM state
++    bool is_vmm = false;
++    int physical_device = 0;
++    size_t vmm_virtual_size = 0;
++    size_t vmm_committed_size = 0;
++    size_t vmm_chunk_size = 0;
++    size_t vmm_granularity = 0;
++    std::vector<size_t> vmm_chunks;
++
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+         name(GGML_CUDA_NAME + std::to_string(device)) {
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
+-        CUDA_CHECK(cudaFree(dev_ptr));
++        if (is_vmm) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
++            if (dev_ptr != nullptr) {
++                ggml_cuda_set_device(device);
++                CUdeviceptr base = (CUdeviceptr) dev_ptr;
++                size_t off = vmm_committed_size;
++                while (!vmm_chunks.empty()) {
++                    const size_t sz = vmm_chunks.back();
++                    vmm_chunks.pop_back();
++                    off -= sz;
++                    CU_CHECK(cuMemUnmap(base + off, sz));
++                }
++                vmm_committed_size = 0;
++                CU_CHECK(cuMemAddressFree(base, vmm_virtual_size));
++            }
++#endif
++        } else {
++            CUDA_CHECK(cudaFree(dev_ptr));
++        }
+     }
+ };
+ 
++static bool ggml_cuda_vmm_commit_up_to(ggml_backend_cuda_buffer_context * ctx, size_t required_bytes) {
++    if (!ctx->is_vmm) {
++        return true;
++    }
++    if (required_bytes <= ctx->vmm_committed_size) {
++        return true;
++    }
++    if (required_bytes > ctx->vmm_virtual_size) {
++        return false;
++    }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
++    ggml_cuda_set_device(ctx->device);
++    CUmemAllocationProp prop = {};
++    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    prop.location.id = ctx->physical_device;
++
++    CUmemAccessDesc access = {};
++    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    access.location.id = ctx->physical_device;
++    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++
++    CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
++    while (ctx->vmm_committed_size < required_bytes) {
++        const size_t remain_virt = ctx->vmm_virtual_size - ctx->vmm_committed_size;
++        const size_t remain_req  = required_bytes - ctx->vmm_committed_size;
++        size_t step = std::max(ctx->vmm_chunk_size, remain_req);
++        step = ctx->vmm_granularity * ((step + ctx->vmm_granularity - 1) / ctx->vmm_granularity);
++        if (step > remain_virt) {
++            step = remain_virt;
++        }
++        // Keep individual allocations <= chunk_size so later shrink() can reclaim at chunk granularity.
++        if (step > ctx->vmm_chunk_size && ctx->vmm_chunk_size >= ctx->vmm_granularity) {
++            step = ctx->vmm_chunk_size;
++        }
++        CUmemGenericAllocationHandle handle = 0;
++        CUresult err = cuMemCreate(&handle, step, &prop, 0);
++        if (err != CUDA_SUCCESS) {
++            GGML_LOG_WARN("%s: cuMemCreate(%.2f MiB) failed on device %d (err=%d)\n",
++                    __func__, step / 1024.0 / 1024.0, ctx->device, (int) err);
++            return false;
++        }
++        const CUdeviceptr ptr = base + ctx->vmm_committed_size;
++        err = cuMemMap(ptr, step, 0, handle, 0);
++        cuMemRelease(handle);
++        if (err != CUDA_SUCCESS) {
++            GGML_LOG_WARN("%s: cuMemMap failed on device %d (err=%d)\n", __func__, ctx->device, (int) err);
++            return false;
++        }
++        err = cuMemSetAccess(ptr, step, &access, 1);
++        if (err != CUDA_SUCCESS) {
++            cuMemUnmap(ptr, step);
++            GGML_LOG_WARN("%s: cuMemSetAccess failed on device %d (err=%d)\n", __func__, ctx->device, (int) err);
++            return false;
++        }
++        CUDA_CHECK(cudaMemsetAsync((void *) ptr, 0, step, cudaStreamPerThread));
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        ctx->vmm_chunks.push_back(step);
++        ctx->vmm_committed_size += step;
++    }
++    return true;
++#else
++    GGML_UNUSED(required_bytes);
++    return false;
++#endif
++}
++
++static size_t ggml_cuda_vmm_shrink_to(ggml_backend_cuda_buffer_context * ctx, size_t target_bytes) {
++    if (!ctx->is_vmm) {
++        return 0;
++    }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
++    ggml_cuda_set_device(ctx->device);
++    CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
++    size_t freed = 0;
++    while (!ctx->vmm_chunks.empty()) {
++        const size_t last = ctx->vmm_chunks.back();
++        if (ctx->vmm_committed_size - last < target_bytes) {
++            break;
++        }
++        const size_t new_committed = ctx->vmm_committed_size - last;
++        CU_CHECK(cuMemUnmap(base + new_committed, last));
++        ctx->vmm_committed_size = new_committed;
++        ctx->vmm_chunks.pop_back();
++        freed += last;
++    }
++    return freed;
++#else
++    GGML_UNUSED(target_bytes);
++    return 0;
++#endif
++}
++
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     delete ctx;
+@@ -1058,6 +1219,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+         return GGML_STATUS_SUCCESS;
+     }
+ 
++    if (ctx->is_vmm) {
++        return GGML_STATUS_SUCCESS;
++    }
++
+     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+         // initialize padding to 0 to avoid possible NaN values
+         const size_t original_size = ggml_nbytes(tensor);
+@@ -1075,6 +1240,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
++    if (ctx->is_vmm && size > 0) {
++        const size_t end = (size_t) ((const char *) tensor->data - (const char *) ctx->dev_ptr) + offset + size;
++        GGML_ASSERT(ggml_cuda_vmm_commit_up_to(ctx, end));
++    }
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -1083,6 +1252,10 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
++    if (ctx->is_vmm && size > 0) {
++        const size_t end = (size_t) ((const char *) tensor->data - (const char *) ctx->dev_ptr) + offset + size;
++        GGML_ASSERT(ggml_cuda_vmm_commit_up_to(ctx, end));
++    }
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -1091,6 +1264,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
++    if (ctx->is_vmm && size > 0) {
++        const size_t end = (size_t) ((const char *) tensor->data - (const char *) ctx->dev_ptr) + offset + size;
++        GGML_ASSERT(ggml_cuda_vmm_commit_up_to(ctx, end));
++    }
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -1242,8 +1419,12 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
++    const size_t sz = ctx->is_vmm ? ctx->vmm_committed_size : buffer->size;
++    if (sz == 0) {
++        return;
++    }
+     ggml_cuda_set_device(ctx->device);
+-    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
++    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, sz, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
+@@ -1361,6 +1542,98 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+     return &ggml_backend_cuda_buffer_types[device];
+ }
+ 
++int ggml_backend_cuda_device_from_buft(ggml_backend_buffer_type_t buft) {
++    if (buft == nullptr || !ggml_backend_buft_is_cuda(buft)) {
++        return -1;
++    }
++    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
++    return ctx->device;
++}
++
++ggml_backend_buffer_t ggml_backend_cuda_vmm_alloc_buffer(int device, size_t virtual_size, size_t initial_commit_size, size_t chunk_size) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
++    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
++        return nullptr;
++    }
++    const auto & dev_info = ggml_cuda_info().devices[device];
++    if (!dev_info.vmm || dev_info.vmm_granularity == 0) {
++        return nullptr;
++    }
++    const size_t gran = dev_info.vmm_granularity;
++    const size_t aligned_virt = std::max<size_t>(gran, gran * ((virtual_size + gran - 1) / gran));
++    const size_t chunk_req = chunk_size > 0 ? chunk_size : (size_t) (32ULL * 1024ULL * 1024ULL);
++    const size_t aligned_chunk = std::max<size_t>(gran, gran * ((chunk_req + gran - 1) / gran));
++
++    ggml_cuda_set_device(device);
++    CUdeviceptr base = 0;
++    CUresult err = cuMemAddressReserve(&base, aligned_virt, 0, 0, 0);
++    if (err != CUDA_SUCCESS) {
++        GGML_LOG_WARN("%s: cuMemAddressReserve(%.2f MiB) failed on device %d (err=%d)\n",
++                __func__, aligned_virt / 1024.0 / 1024.0, device, (int) err);
++        return nullptr;
++    }
++
++    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) base);
++    ctx->is_vmm = true;
++    ctx->physical_device = ggml_cuda_get_physical_device(device);
++    ctx->vmm_virtual_size = aligned_virt;
++    ctx->vmm_committed_size = 0;
++    ctx->vmm_chunk_size = aligned_chunk;
++    ctx->vmm_granularity = gran;
++
++    if (initial_commit_size > 0) {
++        const size_t req = std::min(aligned_virt, initial_commit_size);
++        if (!ggml_cuda_vmm_commit_up_to(ctx, req)) {
++            delete ctx;
++            return nullptr;
++        }
++    }
++
++    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, aligned_virt);
++#else
++    GGML_UNUSED(device);
++    GGML_UNUSED(virtual_size);
++    GGML_UNUSED(initial_commit_size);
++    GGML_UNUSED(chunk_size);
++    return nullptr;
++#endif
++}
++
++bool ggml_backend_cuda_vmm_is_vmm(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return false;
++    }
++    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    return ctx->is_vmm;
++}
++
++bool ggml_backend_cuda_vmm_ensure_committed(ggml_backend_buffer_t buffer, size_t required_bytes) {
++    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return true;
++    }
++    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    return ggml_cuda_vmm_commit_up_to(ctx, required_bytes);
++}
++
++size_t ggml_backend_cuda_vmm_shrink(ggml_backend_buffer_t buffer, size_t target_bytes) {
++    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return 0;
++    }
++    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    return ggml_cuda_vmm_shrink_to(ctx, target_bytes);
++}
++
++size_t ggml_backend_cuda_vmm_committed_size(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr) {
++        return 0;
++    }
++    if (!ggml_backend_buffer_is_cuda(buffer)) {
++        return buffer->size;
++    }
++    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    return ctx->is_vmm ? ctx->vmm_committed_size : buffer->size;
++}
++
+ // Communication context for multi-GPU AllReduce during tensor parallelism.
+ //
+ // Created once per meta backend instance.  Resources for the selected mode
+@@ -3079,11 +3352,49 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
++    if (auto * st = qloth_get_moe_stream(cuda_ctx, false); st != nullptr && st->stream != nullptr) {
++        CUDA_CHECK(cudaStreamSynchronize(st->stream));
++    }
+     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+ 
+     GGML_UNUSED(backend);
+ }
+ 
++bool ggml_backend_cuda_moe_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (buf == nullptr || buf->buft != ggml_backend_cuda_buffer_type(cuda_ctx->device)) {
++        return false;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    auto * st = qloth_get_moe_stream(cuda_ctx, true);
++    if (st->stream == nullptr) {
++        CUDA_CHECK(cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking));
++    }
++    if (st->event == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&st->event, cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st->stream));
++    return true;
++}
++
++void ggml_backend_cuda_moe_copy_mark_done(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    auto * st = qloth_get_moe_stream(cuda_ctx, false);
++    if (st == nullptr || st->stream == nullptr || st->event == nullptr) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    CUDA_CHECK(cudaEventRecord(st->event, st->stream));
++    st->pending = true;
++}
++
+ #ifdef USE_CUDA_GRAPH
+ static bool ggml_cuda_graph_debug_enabled() {
+     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
+@@ -3430,6 +3741,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                // qloth dual-stream MoE overlap: Shared FFN nodes run concurrently on main stream while
++                // missing experts upload on moe_copy_stream; synchronize right before MUL_MAT_ID (or any op fused with it).
++                if (auto * st = qloth_get_moe_stream(cuda_ctx, false); st != nullptr && st->pending) {
++                    bool need_wait = (node->op == GGML_OP_MUL_MAT_ID);
++                    if (!need_wait) {
++                        for (int k = 1; k <= 3 && i + k < cgraph->n_nodes; ++k) {
++                            if (cgraph->nodes[i + k]->op == GGML_OP_MUL_MAT_ID) {
++                                need_wait = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (need_wait) {
++                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st->event, 0));
++                        st->pending = false;
++                    }
++                }
++
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 if (nodes_to_skip != 0) {
+@@ -3469,6 +3798,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     try_launch_concurrent_event(node);
+                }
+             }
++            if (auto * st = qloth_get_moe_stream(cuda_ctx, false); st != nullptr && st->pending) {
++                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st->event, 0));
++                st->pending = false;
++            }
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -3529,13 +3862,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     bool cuda_graph_update_required = false;
+     const void * graph_key = nullptr;
+ 
++    const auto * moe_st = qloth_get_moe_stream(cuda_ctx, false);
++    const bool skip_cuda_graph_for_moe_overlap = (moe_st != nullptr && moe_st->pending);
++
+ #ifdef USE_CUDA_GRAPH
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+-    if (graph->is_enabled()) {
++    if (!skip_cuda_graph_for_moe_overlap && graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_8.cu
+new file mode 100644
+index 0000000..2729945
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q4_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_8.cu
+new file mode 100644
+index 0000000..cb3d60d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q4_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_8.cu
+new file mode 100644
+index 0000000..64affed
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q4_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_8.cu
+new file mode 100644
+index 0000000..18a6732
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q8_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_8.cu
+new file mode 100644
+index 0000000..f34070c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q8_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_8.cu
+new file mode 100644
+index 0000000..b300213
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_8.cu
+@@ -0,0 +1,5 @@
++// qloth on-the-fly Q8_0 FlashAttention MMA instance for Gemma 4 k_eq_v (DKQ=640, DV=512).
++
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 155bc72..7535083 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,8 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-kv-cache.h"
++#include "llama-kv-cache-iswa.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -649,6 +651,13 @@ llama_context::llama_context(
+                     size_t max_row_bytes = 0;
+                     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                         if (!hparams.is_swa(il) && hparams.has_kv(il)) {
++                            // qloth on-the-fly Q4_0/Q8_0 FlashAttention for k_eq_v hsk=640 uses 0-byte F16 dequant scratch
++                            const bool native_quant_fa = cparams.flash_attn && hparams.is_keqv(il) &&
++                                hparams.n_embd_head_k_cache(il) == 640 &&
++                                (params.type_k == GGML_TYPE_Q4_0 || params.type_k == GGML_TYPE_Q8_0);
++                            if (native_quant_fa) {
++                                continue;
++                            }
+                             const size_t row_f16 = (size_t) hparams.n_head_kv(il) * (size_t) hparams.n_embd_head_k_cache(il) * 2ULL;
+                             const size_t factor  = hparams.is_keqv(il) ? 1ULL : 2ULL;
+                             max_row_bytes = std::max(max_row_bytes, row_f16 * factor);
+@@ -667,11 +676,13 @@ llama_context::llama_context(
+                 const size_t compute_res_mib = 280ULL + kv_dequant_mib + mask_mib + logits_mib + mtp_mib;
+                 const size_t reserve = (margin_mib + compute_res_mib) * MiB;
+                 size_t budget = total_free > reserve ? (total_free - reserve) : 0;
++                size_t cap_bytes_resolved = 0;
+                 // Optional self-VRAM cap (QLOTH_VRAM_CAP_MIB): bounds THIS process's total GPU footprint
+                 // regardless of whether a game is already running or launched later.
+                 if (cap_env && cap_env[0] != '\0') {
+                     const size_t cap_bytes = (size_t) std::max(0L, std::strtol(cap_env, nullptr, 10)) * MiB;
+                     if (cap_bytes > 0) {
++                        cap_bytes_resolved = cap_bytes;
+                         size_t self_gpu_bytes = 0;
+                         for (const auto & [buft, sz] : model.memory_breakdown()) {
+                             if (!ggml_backend_buft_is_host(buft)) {
+@@ -709,9 +720,58 @@ llama_context::llama_context(
+                             __func__, resolved_moe_cache / MiB, clamped / MiB, total_free / MiB, margin_mib);
+                     resolved_moe_cache = clamped;
+                 }
++                vram_gov_margin_bytes      = margin_mib * MiB;
++                vram_gov_cap_bytes         = cap_bytes_resolved;
++                vram_gov_compute_res_bytes = (compute_res_mib + 240ULL) * MiB;
++                const char * gov_env = getenv("QLOTH_VRAM_GOVERNOR");
++                vram_gov_enabled = (gov_env == nullptr || gov_env[0] != '0');
+             }
+             if (resolved_moe_cache > 0 && resolved_moe_cache != SIZE_MAX) {
+-                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, resolved_moe_cache, cparams.moe_cache_cpu_share);
++                // Reserve up to 6400 MiB of CUDA VMM virtual address space so the MoE cache can automatically
++                // expand back to full speed when games exit or long KV sessions clear.
++                size_t moe_virtual_bytes = std::max<size_t>(resolved_moe_cache, (size_t) (6400ULL * 1024ULL * 1024ULL));
++                if (max_env && max_env[0] != '\0') {
++                    const size_t max_b = (size_t) std::max(0L, std::strtol(max_env, nullptr, 10)) * 1024ULL * 1024ULL;
++                    if (max_b > 0) {
++                        moe_virtual_bytes = std::min(moe_virtual_bytes, max_b);
++                    }
++                }
++                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft,
++                        resolved_moe_cache, cparams.moe_cache_cpu_share, moe_virtual_bytes);
++            }
++        }
++
++        // Wire elastic KV VMM growth to automatically reclaim VRAM from the elastic MoE cache when needed
++        if (memory && moe_cache) {
++            llama_kv_cache * kv_base = nullptr;
++            if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
++                kv_base = iswa->get_base();
++            } else {
++                kv_base = dynamic_cast<llama_kv_cache *>(memory.get());
++            }
++            if (kv_base != nullptr) {
++                kv_base->set_vmm_reclaim_cb([this](size_t add_bytes) -> size_t {
++                    if (!moe_cache) {
++                        return 0;
++                    }
++                    size_t dev_free = 0, dev_total = 0;
++                    for (auto & backend : backends) {
++                        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++                        auto dev_type = ggml_backend_dev_type(dev);
++                        if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                            size_t f = 0, t = 0;
++                            ggml_backend_dev_memory(dev, &f, &t);
++                            dev_free += f;
++                            dev_total += t;
++                        }
++                    }
++                    const size_t safety = std::max<size_t>(vram_gov_margin_bytes > 0 ? vram_gov_margin_bytes : 768ULL * 1024ULL * 1024ULL, 512ULL * 1024ULL * 1024ULL);
++                    const size_t needed = add_bytes + safety;
++                    if (dev_free >= needed) {
++                        return 0;
++                    }
++                    return moe_cache->shrink_by_bytes(needed - dev_free);
++                });
+             }
+         }
+ 
+@@ -2233,12 +2293,73 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+     return false; // all sequences use backend sampling
+ }
+ 
++void llama_context::govern_vram() {
++    if (!vram_gov_enabled || !moe_cache || model.no_alloc()) {
++        return;
++    }
++    const int64_t now_us = ggml_time_us();
++    if (vram_gov_last_us != 0 && now_us - vram_gov_last_us < 2000000) {
++        return;
++    }
++    vram_gov_last_us = now_us;
++
++    size_t dev_free = 0, dev_total = 0;
++    for (auto & backend : backends) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++        auto dev_type = ggml_backend_dev_type(dev);
++        if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            size_t f = 0, t = 0;
++            ggml_backend_dev_memory(dev, &f, &t);
++            dev_free += f;
++            dev_total += t;
++        }
++    }
++    if (dev_total == 0) {
++        return;
++    }
++
++    const size_t MiB = 1024ULL * 1024ULL;
++    const size_t margin = vram_gov_margin_bytes > 0 ? vram_gov_margin_bytes : 768ULL * MiB;
++    const size_t low_wm = std::max<size_t>(384ULL * MiB, (margin * 2) / 3);
++    const size_t high_wm = margin + 384ULL * MiB;
++
++    if (dev_free < low_wm) {
++        // External app (e.g. game/VRChat) or growing KV is pressuring VRAM: yield MoE cache pages immediately
++        const size_t need = margin > dev_free ? (margin - dev_free) : 128ULL * MiB;
++        moe_cache->shrink_by_bytes(need);
++    } else if (dev_free > high_wm && moe_cache->can_expand()) {
++        size_t avail = dev_free - margin;
++        if (vram_gov_cap_bytes > 0) {
++            size_t self_gpu_bytes = moe_cache->committed_bytes() + vram_gov_compute_res_bytes;
++            for (const auto & [buft, sz] : model.memory_breakdown()) {
++                if (!ggml_backend_buft_is_host(buft)) {
++                    self_gpu_bytes += sz;
++                }
++            }
++            if (memory) {
++                for (const auto & [buft, sz] : memory->memory_breakdown()) {
++                    if (!ggml_backend_buft_is_host(buft)) {
++                        self_gpu_bytes += sz;
++                    }
++                }
++            }
++            const size_t cap_headroom = vram_gov_cap_bytes > self_gpu_bytes ? (vram_gov_cap_bytes - self_gpu_bytes) : 0;
++            avail = std::min(avail, cap_headroom);
++        }
++        if (avail >= 128ULL * MiB) {
++            moe_cache->expand_by_bytes(avail);
++        }
++    }
++}
++
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+     }
+ 
++    govern_vram();
++
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+         return -1;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c..860d65e 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -346,6 +346,14 @@ private:
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
+ 
++    // qloth real-time VRAM governor (auto-shrinks MoE cache under game/KV pressure, re-expands when VRAM frees)
++    void govern_vram();
++    int64_t vram_gov_last_us = 0;
++    size_t  vram_gov_margin_bytes = 0;
++    size_t  vram_gov_cap_bytes = 0;
++    size_t  vram_gov_compute_res_bytes = 0;
++    bool    vram_gov_enabled = false;
++
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9cd1e71..0d562be 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2341,7 +2341,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * overlap_compute) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2361,7 +2362,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        overlap_compute
+     );
+ }
+ 
+@@ -2388,7 +2390,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * overlap_compute) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2554,6 +2557,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+ 
++    // qloth dual-stream overlap: schedule independent compute (e.g., Gemma 4 Shared FFN) after the
++    // MoE lookup split boundary and before MUL_MAT_ID so missing-expert DMA runs concurrently on copy_stream.
++    if (overlap_compute != nullptr && cache.slots != nullptr) {
++        ggml_build_forward_expand(gf, overlap_compute);
++    }
++
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+     if (weight_before_ffn) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4a1d497..ce2f08e 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1286,7 +1286,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * overlap_compute = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1311,7 +1312,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * overlap_compute = nullptr) const;
+ 
+     //
+     // inputs
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 5e2cf9b..db89c5e 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -12,6 +12,42 @@
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
++#if !defined(_WIN32)
++#include <dlfcn.h>
++#endif
++
++namespace {
++
++struct qloth_kv_vmm_hooks {
++    using dev_from_buft_fn = int (*)(ggml_backend_buffer_type_t);
++    using vmm_alloc_fn     = ggml_backend_buffer_t (*)(int, size_t, size_t, size_t);
++    using vmm_ensure_fn    = bool (*)(ggml_backend_buffer_t, size_t);
++    using vmm_shrink_fn    = size_t (*)(ggml_backend_buffer_t, size_t);
++    using vmm_committed_fn = size_t (*)(ggml_backend_buffer_t);
++
++    dev_from_buft_fn dev_from_buft = nullptr;
++    vmm_alloc_fn     vmm_alloc     = nullptr;
++    vmm_ensure_fn    vmm_ensure    = nullptr;
++    vmm_shrink_fn    vmm_shrink    = nullptr;
++    vmm_committed_fn vmm_committed = nullptr;
++
++    qloth_kv_vmm_hooks() {
++#if !defined(_WIN32)
++        dev_from_buft = (dev_from_buft_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_device_from_buft");
++        vmm_alloc     = (vmm_alloc_fn)     dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_alloc_buffer");
++        vmm_ensure    = (vmm_ensure_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_ensure_committed");
++        vmm_shrink    = (vmm_shrink_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_shrink");
++        vmm_committed = (vmm_committed_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_committed_size");
++#endif
++    }
++};
++
++static const qloth_kv_vmm_hooks & get_kv_vmm_hooks() {
++    static const qloth_kv_vmm_hooks hooks;
++    return hooks;
++}
++
++} // namespace
+ #include <unordered_map>
+ 
+ static bool ggml_is_power_of_2(int n) {
+@@ -162,6 +198,34 @@ llama_kv_cache::llama_kv_cache(
+ 
+     const bool is_mla = hparams.is_mla();
+ 
++    const auto & vmm_hooks = get_kv_vmm_hooks();
++    bool elastic_kv = true;
++    if (const char * ekv_env = getenv("QLOTH_ELASTIC_KV"); ekv_env != nullptr && ekv_env[0] == '0') {
++        elastic_kv = false;
++    }
++    const bool use_elastic_vmm = elastic_kv && !no_alloc && other == nullptr &&
++        swa_type == LLAMA_SWA_TYPE_NONE && n_stream == 1 && kv_size >= 65536 &&
++        vmm_hooks.dev_from_buft != nullptr && vmm_hooks.vmm_alloc != nullptr;
++
++    if (use_elastic_vmm) {
++        uint32_t init_c = 32768;
++        if (const char * env = getenv("QLOTH_ELASTIC_KV_INIT_CELLS"); env != nullptr && env[0] != '\0') {
++            const long v = std::strtol(env, nullptr, 10);
++            if (v >= 4096) {
++                init_c = (uint32_t) v;
++            }
++        }
++        vmm_init_cells = std::min<uint32_t>(kv_size, GGML_PAD(init_c, 256));
++        vmm_committed_cells = vmm_init_cells;
++
++        ggml_init_params vparams = {
++            /* .mem_size   = */ (size_t) (4 * n_layer + 8) * ggml_tensor_overhead(),
++            /* .mem_buffer = */ nullptr,
++            /* .no_alloc   = */ true,
++        };
++        vmm_ctx.reset(ggml_init(vparams));
++    }
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+@@ -225,7 +289,10 @@ llama_kv_cache::llama_kv_cache(
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+ 
+-        ggml_context * ctx = ctx_for_buft(buft);
++        const int vmm_dev = (use_elastic_vmm && vmm_ctx) ? vmm_hooks.dev_from_buft(buft) : -1;
++        const bool layer_use_vmm = vmm_dev >= 0;
++
++        ggml_context * ctx = layer_use_vmm ? vmm_ctx.get() : ctx_for_buft(buft);
+         if (!ctx) {
+             throw std::runtime_error("failed to create ggml context for kv cache");
+         }
+@@ -238,12 +305,45 @@ llama_kv_cache::llama_kv_cache(
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+ 
++        auto bind_vmm = [&](ggml_tensor * t) {
++            if (!t || !layer_use_vmm) {
++                return;
++            }
++            const size_t virt_bytes  = ggml_backend_buft_get_alloc_size(buft, t);
++            const size_t row_bytes   = t->nb[1];
++            const size_t init_bytes  = std::min(virt_bytes, (size_t) vmm_init_cells * row_bytes);
++            const size_t chunk_bytes = std::max<size_t>(4ULL * 1024ULL * 1024ULL, (size_t) vmm_chunk_cells * row_bytes);
++            ggml_backend_buffer_ptr vbuf(vmm_hooks.vmm_alloc(vmm_dev, virt_bytes, init_bytes, chunk_bytes));
++            if (!vbuf) {
++                throw std::runtime_error("failed to allocate CUDA VMM buffer for elastic KV cache");
++            }
++            t->buffer = vbuf.get();
++            t->data   = ggml_backend_buffer_get_base(vbuf.get());
++            vmm_entries.push_back({ std::move(vbuf), t, row_bytes });
++        };
++        if (layer_use_vmm) {
++            bind_vmm(k);
++            bind_vmm(v);
++        }
++
+         std::vector<ggml_tensor *> k_stream;
+         std::vector<ggml_tensor *> v_stream;
+ 
+         for (uint32_t s = 0; s < n_stream; ++s) {
+-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
++            ggml_tensor * ks = has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr;
++            ggml_tensor * vs = has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr;
++            if (layer_use_vmm) {
++                if (ks) {
++                    ks->buffer = k->buffer;
++                    ks->data   = (char *) k->data + s * k->nb[2];
++                }
++                if (vs) {
++                    vs->buffer = v->buffer;
++                    vs->data   = (char *) v->data + s * v->nb[2];
++                }
++            }
++            k_stream.push_back(ks);
++            v_stream.push_back(vs);
+         }
+ 
+         map_layer_ids[il] = layers.size();
+@@ -281,6 +381,16 @@ llama_kv_cache::llama_kv_cache(
+ 
+         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+     }
++    if (!vmm_entries.empty()) {
++        size_t total_comm = 0;
++        size_t total_virt = 0;
++        for (const auto & e : vmm_entries) {
++            total_comm += vmm_hooks.vmm_committed ? vmm_hooks.vmm_committed(e.buf.get()) : ggml_backend_buffer_get_size(e.buf.get());
++            total_virt += ggml_backend_buffer_get_size(e.buf.get());
++        }
++        LLAMA_LOG_INFO("%s: qloth_elastic_kv VMM: %zu tensors, initial physical = %.2f MiB (%u/%u cells), virtual = %.2f MiB\n",
++                __func__, vmm_entries.size(), total_comm / 1024.0 / 1024.0, vmm_committed_cells, kv_size, total_virt / 1024.0 / 1024.0);
++    }
+ 
+     {
+         const size_t memory_size_k = size_k_bytes();
+@@ -438,10 +548,96 @@ void llama_kv_cache::clear(bool data) {
+         v_heads[s] = 0;
+     }
+ 
++    try_shrink_vmm_cells();
++
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+         }
++        for (auto & e : vmm_entries) {
++            ggml_backend_buffer_clear(e.buf.get(), 0);
++        }
++    }
++}
++
++void llama_kv_cache::set_vmm_reclaim_cb(std::function<size_t(size_t)> cb) {
++    vmm_reclaim_cb = std::move(cb);
++}
++
++bool llama_kv_cache::ensure_vmm_cells(uint32_t needed_cells) {
++    if (vmm_entries.empty()) {
++        return true;
++    }
++    const uint32_t kv_max = v_cells[0].size();
++    const uint32_t req = std::min<uint32_t>(kv_max, GGML_PAD(needed_cells + 256, 256));
++    if (req <= vmm_committed_cells) {
++        return true;
++    }
++    const uint32_t target = std::min<uint32_t>(kv_max, std::max(req, GGML_PAD(req, vmm_chunk_cells)));
++    const auto & hooks = get_kv_vmm_hooks();
++    if (!hooks.vmm_ensure || !hooks.vmm_committed) {
++        return false;
++    }
++
++    size_t add_bytes = 0;
++    for (const auto & e : vmm_entries) {
++        const size_t want = (size_t) target * e.row_bytes;
++        const size_t cur  = hooks.vmm_committed(e.buf.get());
++        if (want > cur) {
++            add_bytes += (want - cur) + 2ULL * 1024ULL * 1024ULL;
++        }
++    }
++    if (add_bytes > 0 && vmm_reclaim_cb) {
++        vmm_reclaim_cb(add_bytes);
++    }
++
++    for (auto & e : vmm_entries) {
++        const size_t want = std::min(ggml_backend_buffer_get_size(e.buf.get()), (size_t) target * e.row_bytes);
++        if (!hooks.vmm_ensure(e.buf.get(), want)) {
++            LLAMA_LOG_ERROR("qloth_elastic_kv: failed to expand KV VMM buffer to %u cells (%.1f MiB)\n",
++                    target, want / 1024.0 / 1024.0);
++            return false;
++        }
++    }
++    vmm_committed_cells = target;
++    size_t total_comm = 0;
++    for (const auto & e : vmm_entries) {
++        total_comm += hooks.vmm_committed(e.buf.get());
++    }
++    LLAMA_LOG_INFO("qloth_elastic_kv: expanded KV physical commit -> %u/%u cells (%.1f MiB)\n",
++            vmm_committed_cells, kv_max, total_comm / 1024.0 / 1024.0);
++    return true;
++}
++
++void llama_kv_cache::try_shrink_vmm_cells() {
++    if (vmm_entries.empty()) {
++        return;
++    }
++    const auto & hooks = get_kv_vmm_hooks();
++    if (!hooks.vmm_shrink || !hooks.vmm_committed) {
++        return;
++    }
++    const uint32_t used_max = v_cells[0].used_max_p1();
++    const uint32_t kv_max   = v_cells[0].size();
++    const uint32_t target   = std::min<uint32_t>(kv_max,
++            std::max<uint32_t>(vmm_init_cells, GGML_PAD(used_max + 4096, vmm_chunk_cells)));
++    // Hysteresis of 1 chunk (32k cells) avoids thrashing
++    if (target + vmm_chunk_cells > vmm_committed_cells) {
++        return;
++    }
++    size_t freed = 0;
++    for (auto & e : vmm_entries) {
++        const size_t keep = (size_t) target * e.row_bytes;
++        freed += hooks.vmm_shrink(e.buf.get(), keep);
++    }
++    if (freed > 0) {
++        vmm_committed_cells = target;
++        size_t total_comm = 0;
++        for (const auto & e : vmm_entries) {
++            total_comm += hooks.vmm_committed(e.buf.get());
++        }
++        LLAMA_LOG_INFO("qloth_elastic_kv: reclaimed unused KV pages -> %u/%u cells (freed %.1f MiB, committed %.1f MiB)\n",
++                vmm_committed_cells, kv_max, freed / 1024.0 / 1024.0, total_comm / 1024.0 / 1024.0);
+     }
+ }
+ 
+@@ -499,6 +695,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         }
+     }
+ 
++    try_shrink_vmm_cells();
++
+     return true;
+ }
+ 
+@@ -739,6 +937,14 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
+     auto ret = ctxs_bufs.memory_breakdown();
+ 
++    const auto & hooks = get_kv_vmm_hooks();
++    for (const auto & e : vmm_entries) {
++        const size_t sz = hooks.vmm_committed
++            ? hooks.vmm_committed(e.buf.get())
++            : ggml_backend_buffer_get_size(e.buf.get());
++        ret[ggml_backend_buffer_get_type(e.buf.get())] += sz;
++    }
++
+     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
+         ret[buft] += size;
+     }
+@@ -1157,6 +1363,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+ 
+     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+ 
++    if (!vmm_entries.empty()) {
++        uint32_t max_cell = 0;
++        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++            for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
++                max_cell = std::max(max_cell, sinfo.idxs[s][ii]);
++            }
++        }
++        if (!ensure_vmm_cells(max_cell + 1)) {
++            LLAMA_LOG_ERROR("%s: elastic KV VMM expansion failed at cell %u\n", __func__, max_cell);
++        }
++    }
++
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+             const uint32_t i = s*sinfo.size() + ii;
+@@ -2859,6 +3077,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+             runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
+             i0 = i1;
+         }
++        if (!vmm_entries.empty()) {
++            uint32_t max_to = 0;
++            for (const auto & r : runs) {
++                max_to = std::max(max_to, r.to);
++            }
++            if (!ensure_vmm_cells(max_to)) {
++                return false;
++            }
++        }
+     }
+ 
+     uint32_t v_trans;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..3728aee 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -5,6 +5,7 @@
+ #include "llama-kv-cells.h"
+ #include "llama-memory.h"
+ 
++#include <functional>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -157,6 +158,11 @@ public:
+     // llama_kv_cache specific API
+     //
+ 
++    // qloth elastic CUDA VMM KV API: register a reclaim callback (e.g., shrink MoE cache) before growing KV
++    void set_vmm_reclaim_cb(std::function<size_t(size_t)> cb);
++    bool ensure_vmm_cells(uint32_t needed_cells);
++    void try_shrink_vmm_cells();
++
+     uint32_t get_size()     const;
+     uint32_t get_n_seq_max() const;
+     uint32_t get_n_stream() const;
+@@ -329,6 +335,19 @@ private:
+     // ggml contexts for the KV cache along with the allocated backend buffers:
+     llama_memory_bufs ctxs_bufs;
+ 
++    // qloth elastic CUDA VMM buffers for demand-paged Global KV layers
++    struct vmm_entry {
++        ggml_backend_buffer_ptr buf;
++        ggml_tensor * tensor = nullptr;
++        size_t row_bytes = 0;
++    };
++    ggml_context_ptr vmm_ctx;
++    std::vector<vmm_entry> vmm_entries;
++    uint32_t vmm_committed_cells = 0;
++    uint32_t vmm_init_cells = 0;
++    uint32_t vmm_chunk_cells = 32768;
++    std::function<size_t(size_t)> vmm_reclaim_cb;
++
+     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
+     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+     std::vector<uint32_t> v_heads;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 97f6f24..2c443c3 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -16,9 +16,47 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <vector>
++#if !defined(_WIN32)
++#include <dlfcn.h>
++#endif
+ 
+ namespace {
+ 
++struct qloth_cuda_hooks {
++    using dev_from_buft_fn  = int (*)(ggml_backend_buffer_type_t);
++    using vmm_alloc_fn      = ggml_backend_buffer_t (*)(int, size_t, size_t, size_t);
++    using vmm_ensure_fn     = bool (*)(ggml_backend_buffer_t, size_t);
++    using vmm_shrink_fn     = size_t (*)(ggml_backend_buffer_t, size_t);
++    using vmm_committed_fn  = size_t (*)(ggml_backend_buffer_t);
++    using moe_set_async_fn  = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
++    using moe_mark_done_fn  = void (*)(ggml_backend_t);
++
++    dev_from_buft_fn dev_from_buft = nullptr;
++    vmm_alloc_fn     vmm_alloc     = nullptr;
++    vmm_ensure_fn    vmm_ensure    = nullptr;
++    vmm_shrink_fn    vmm_shrink    = nullptr;
++    vmm_committed_fn vmm_committed = nullptr;
++    moe_set_async_fn moe_set_async = nullptr;
++    moe_mark_done_fn moe_mark_done = nullptr;
++
++    qloth_cuda_hooks() {
++#if !defined(_WIN32)
++        dev_from_buft = (dev_from_buft_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_device_from_buft");
++        vmm_alloc     = (vmm_alloc_fn)     dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_alloc_buffer");
++        vmm_ensure    = (vmm_ensure_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_ensure_committed");
++        vmm_shrink    = (vmm_shrink_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_shrink");
++        vmm_committed = (vmm_committed_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_committed_size");
++        moe_set_async = (moe_set_async_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_moe_set_tensor_async");
++        moe_mark_done = (moe_mark_done_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_moe_copy_mark_done");
++#endif
++    }
++};
++
++static const qloth_cuda_hooks & get_cuda_hooks() {
++    static const qloth_cuda_hooks hooks;
++    return hooks;
++}
++
+ // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
+ // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
+ // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
+@@ -30,6 +68,7 @@ struct moe_cache_lru {
+ 
+     int32_t n_expert = 0;
+     int32_t n_slots  = 0;
++    int32_t active_slots = 0; // <= n_slots when dynamically shrunk via CUDA VMM
+     int32_t empty    = 0; // slot of the experts that are not cached
+ 
+     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
+@@ -58,26 +97,30 @@ struct moe_cache_lru {
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+ 
+-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
++    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t initial_active = -1) {
+         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+         this->n_expert = n_expert;
+         this->n_slots  = n_slots;
++        this->active_slots = (initial_active > 0 && initial_active <= n_slots) ? initial_active : n_slots;
+         this->empty    = n_slots;
+         slot_map.assign(n_layer, nullptr);
+         key_of.assign(n_slots, -1);
+-        prev.resize(n_slots);
+-        next.resize(n_slots);
+-        for (int32_t s = 0; s < n_slots; ++s) {
+-            prev[s] = s - 1;
+-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+-        }
++        prev.assign(n_slots, -1);
++        next.assign(n_slots, -1);
++        list_of.assign(n_slots, -1);
+         for (int c = 0; c < n_class; ++c) {
+             head[c] = -1;
+             tail[c] = -1;
+         }
+-        head[0] = 0;
+-        tail[0] = n_slots - 1;
+-        list_of.assign(n_slots, 0);
++        for (int32_t s = 0; s < this->active_slots; ++s) {
++            prev[s] = s - 1;
++            next[s] = s + 1 < this->active_slots ? s + 1 : -1;
++            list_of[s] = 0;
++        }
++        if (this->active_slots > 0) {
++            head[0] = 0;
++            tail[0] = this->active_slots - 1;
++        }
+         crf.assign((size_t) n_layer*n_expert, 0.0f);
+         last_use.assign((size_t) n_layer*n_expert, -1);
+         clock.assign(n_layer, 0);
+@@ -87,6 +130,60 @@ struct moe_cache_lru {
+         }
+     }
+ 
++    // Detach slot s from its current LRU list (if attached)
++    void detach(int32_t s) {
++        const int from = list_of[s];
++        if (from < 0) {
++            return;
++        }
++        if (prev[s] >= 0) {
++            next[prev[s]] = next[s];
++        } else {
++            head[from] = next[s];
++        }
++        if (next[s] >= 0) {
++            prev[next[s]] = prev[s];
++        } else {
++            tail[from] = prev[s];
++        }
++        prev[s] = -1;
++        next[s] = -1;
++        list_of[s] = -1;
++    }
++
++    // Dynamically shrink or expand active_slots in [1..n_slots]
++    void resize_active_slots(int32_t new_active) {
++        new_active = std::clamp(new_active, 0, n_slots);
++        if (new_active < active_slots) {
++            for (int32_t s = new_active; s < active_slots; ++s) {
++                detach(s);
++                if (key_of[s] >= 0) {
++                    const int32_t key = key_of[s];
++                    if (slot_map[key_layer(key)] != nullptr) {
++                        slot_map[key_layer(key)][key_expert(key)] = empty;
++                    }
++                    key_of[s] = -1;
++                    n_filled--;
++                }
++            }
++        } else if (new_active > active_slots) {
++            // Link newly active empty slots to the head of list 0 so victim() reuses them first
++            for (int32_t s = new_active - 1; s >= active_slots; --s) {
++                key_of[s] = -1;
++                prev[s] = -1;
++                next[s] = head[0];
++                if (head[0] >= 0) {
++                    prev[head[0]] = s;
++                } else {
++                    tail[0] = s;
++                }
++                head[0] = s;
++                list_of[s] = 0;
++            }
++        }
++        active_slots = new_active;
++    }
++
+     // move slot s to the most recently used end of list c
+     void move(int32_t s, int c) {
+         const int from = list_of[s];
+@@ -225,7 +322,7 @@ struct moe_cache_lru {
+                 uniq.push_back(ids[i]);
+             }
+         }
+-        if (uniq.size() > (size_t) n_slots) {
++        if (uniq.size() > (size_t) active_slots) {
+             return false;
+         }
+ 
+@@ -357,7 +454,9 @@ struct llama_moe_cache::impl {
+         // banks and their views
+         ggml_context_ptr ctx;
+         ggml_backend_buffer_ptr buf;
++        ggml_context_ptr ctx_vmm;
+         size_t buf_size = 0;
++        int cuda_device = -1;
+ 
+         // pinned host buffers for fast async D2H ids readback and H2D expert uploads
+         ggml_backend_buffer_ptr ids_buf;
+@@ -375,11 +474,15 @@ struct llama_moe_cache::impl {
+         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
+         std::vector<int32_t> layers;
+         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
++        std::vector<ggml_backend_buffer_ptr> vmm_bank_bufs; // per-bank CUDA VMM buffer when elastic VMM is active
+         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
+         std::vector<llama_moe_cache_scales> scale_banks;
+         size_t n_scalar = 0; // per-tensor scales of all layers
+         size_t host_bytes = 0;
+-        int32_t n_slots = 0;
++        int32_t n_slots = 0;        // virtual capacity (max slots)
++        int32_t n_slots_active = 0; // currently physically committed slots (<= n_slots)
++        int32_t n_slots_min = 0;    // minimum guaranteed slots when shrinking
++        bool    is_vmm = false;
+         moe_cache_lru lru;
+     };
+ 
+@@ -442,15 +545,26 @@ struct llama_moe_cache::impl {
+     // views used by copy_experts
+     ggml_context_ptr ctx_views;
+ 
+-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
++    bool use_dual_stream = false;
++
++    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t virtual_size) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
++        const auto & hooks = get_cuda_hooks();
++        if (const char * ds_env = getenv("QLOTH_MOE_DUAL_STREAM"); ds_env != nullptr && ds_env[0] == '1') {
++            use_dual_stream = true;
++        }
++        bool elastic_moe = true;
++        if (const char * em_env = getenv("QLOTH_ELASTIC_MOE"); em_env != nullptr && em_env[0] == '0') {
++            elastic_moe = false;
++        }
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                 auto & d = devices.emplace_back();
+-                d.backend   = backends[i];
+-                d.buft      = bufts[i];
+-                d.host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[i]));
++                d.backend     = backends[i];
++                d.buft        = bufts[i];
++                d.host_buft   = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[i]));
++                d.cuda_device = hooks.dev_from_buft ? hooks.dev_from_buft(d.buft) : -1;
+             }
+         }
+         if (devices.empty()) {
+@@ -577,27 +691,50 @@ struct llama_moe_cache::impl {
+             }
+             write_trace_header(split_sum);
+         }
++        const size_t eff_virtual_size = (virtual_size > size && elastic_moe && !no_alloc && n_zero == 0 && hooks.vmm_alloc != nullptr)
++            ? virtual_size : size;
+         std::vector<size_t> n_tensors(devices.size(), 0);
++        std::vector<size_t> n_tensors_vmm(devices.size(), 0);
+         size_t n_tensors_host = 0;
+         for (group & g : groups) {
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
++            const size_t  budget_init = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
++            const size_t  budget_virt = (size_t) ((double) eff_virtual_size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+-                g.n_slots++;
++            int32_t init_slots = 0;
++            while (init_slots < max_slots && alloc_size(g, init_slots + 1) <= budget_init) {
++                init_slots++;
+             }
+-            if (g.n_slots < n_expert_used) {
++            if (init_slots < n_expert_used) {
+                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
+                 g.n_slots = 0;
+                 continue;
+             }
+-            g.lru.init(model.layers.size(), n_expert, g.n_slots);
++            g.is_vmm = elastic_moe && !no_alloc && n_zero == 0 && d.cuda_device >= 0 && hooks.vmm_alloc != nullptr;
++            if (g.is_vmm) {
++                g.n_slots = init_slots;
++                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget_virt) {
++                    g.n_slots++;
++                }
++                g.n_slots_active = init_slots;
++                g.n_slots_min = std::min(g.n_slots_active, std::max<int32_t>(n_expert_used * 16, 128));
++            } else {
++                g.n_slots = init_slots;
++                g.n_slots_active = init_slots;
++                g.n_slots_min = init_slots;
++            }
++            g.lru.init(model.layers.size(), n_expert, g.n_slots, g.n_slots_active);
+             size_t n_scales = 0;
+             for (const auto & rows : g.scale_rows) {
+                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+             }
+-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
++            if (g.is_vmm) {
++                n_tensors_vmm[g.id] += g.ref.size() * (1 + g.layers.size());
++                n_tensors[g.id]     += n_scales * (1 + g.layers.size()) + g.n_scalar;
++            } else {
++                n_tensors[g.id]     += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
++            }
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+         }
+         if (n_tensors_host == 0) {
+@@ -620,6 +757,9 @@ struct llama_moe_cache::impl {
+             if (n_tensors[id] > 0) {
+                 devices[id].ctx = init_ctx(n_tensors[id]);
+             }
++            if (n_tensors_vmm[id] > 0) {
++                devices[id].ctx_vmm = init_ctx(n_tensors_vmm[id]);
++            }
+         }
+         ctx_host  = init_ctx(n_tensors_host);
+         ctx_views = init_ctx(2);
+@@ -636,17 +776,32 @@ struct llama_moe_cache::impl {
+             if (g.n_slots == 0) {
+                 continue;
+             }
+-            ggml_context * ctx = devices[g.id].ctx.get();
++            ggml_context * ctx_scales = devices[g.id].ctx.get();
++            ggml_context * ctx_banks  = g.is_vmm ? devices[g.id].ctx_vmm.get() : ctx_scales;
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                 const ggml_tensor * t = g.ref[ip];
+-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
++                ggml_tensor * bank = ggml_new_tensor_3d(ctx_banks, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
++                if (g.is_vmm) {
++                    const size_t virt_bytes = ggml_backend_buft_get_alloc_size(devices[g.id].buft, bank);
++                    // +1 guard slot so CUDA MMQ never over-reads into unmapped pages
++                    const size_t init_bytes = std::min(virt_bytes, (size_t) (g.n_slots_active + 1) * bank->nb[2]);
++                    const size_t chunk_bytes = 16ULL * 1024ULL * 1024ULL;
++                    ggml_backend_buffer_ptr vbuf(hooks.vmm_alloc(devices[g.id].cuda_device, virt_bytes, init_bytes, chunk_bytes));
++                    if (!vbuf) {
++                        throw std::runtime_error("failed to allocate CUDA VMM buffer for MoE cache bank");
++                    }
++                    ggml_backend_buffer_set_usage(vbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    bank->buffer = vbuf.get();
++                    bank->data   = ggml_backend_buffer_get_base(vbuf.get());
++                    g.vmm_bank_bufs.push_back(std::move(vbuf));
++                }
+                 g.banks.push_back(bank);
+                 llama_moe_cache_scales scale_banks = {};
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (g.scale_rows[ip][k] > 0) {
+-                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
++                        scale_banks[k] = ggml_new_tensor_2d(ctx_scales, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
+                         ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
+                     }
+                 }
+@@ -660,15 +815,19 @@ struct llama_moe_cache::impl {
+                 l.scales.resize(l.experts.size());
+                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                     ggml_tensor * bank   = g.banks[ip];
+-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
++                    ggml_tensor * cached = ggml_view_3d(ctx_banks, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
++                    if (g.is_vmm) {
++                        cached->buffer = bank->buffer;
++                        cached->data   = bank->data;
++                    }
+                     llama_moe_cache_scales bound = scales[ip];
+                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                         ggml_tensor * scale      = scales[ip][k];
+                         ggml_tensor * scale_bank = g.scale_banks[ip][k];
+                         if (scale_bank == nullptr) {
+                             if (scale != nullptr) {
+-                                bound[k] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++                                bound[k] = ggml_new_tensor_1d(ctx_scales, GGML_TYPE_F32, 1);
+                                 ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                                 scalar_scales.emplace_back(bound[k], scale);
+                             }
+@@ -679,8 +838,8 @@ struct llama_moe_cache::impl {
+                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
+                         }
+                         const int64_t rows = g.scale_rows[ip][k];
+-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
++                        bound[k] = rows == 1 ? ggml_view_1d(ctx_scales, scale_bank, g.n_slots + n_zero, 0) :
++                            ggml_view_2d(ctx_scales, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                     }
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+@@ -712,14 +871,26 @@ struct llama_moe_cache::impl {
+             }
+         }
+         for (device & d : devices) {
+-            if (!d.ctx) {
++            if (!d.ctx && !d.ctx_vmm) {
+                 continue;
+             }
+-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
++            if (d.ctx) {
++                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
++                if (!no_alloc) {
++                    ggml_backend_buffer_clear(d.buf.get(), 0);
++                    d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
++                }
++            } else {
++                d.buf_size = 0;
++            }
++            for (const group & g : groups) {
++                if (g.id == (int32_t) (&d - devices.data()) && g.is_vmm) {
++                    for (const auto & vbuf : g.vmm_bank_bufs) {
++                        d.buf_size += hooks.vmm_committed ? hooks.vmm_committed(vbuf.get()) : ggml_backend_buffer_get_size(vbuf.get());
++                    }
++                }
++            }
+             if (!no_alloc) {
+-                ggml_backend_buffer_clear(d.buf.get(), 0);
+-                d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+-
+                 if (d.host_buft != nullptr) {
+                     const size_t ids_bytes = 64ULL * 1024ULL;
+                     d.ids_buf.reset(ggml_backend_buft_alloc_buffer(d.host_buft, ids_bytes));
+@@ -791,9 +962,11 @@ struct llama_moe_cache::impl {
+                 100.0*cpu_share, (long long) max_batch);
+             for (const group & g : groups) {
+                 if (g.id == (int32_t) id) {
+-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+-                        (double) g.n_slots/(g.layers.size()*n_expert_used));
++                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d/%d slots (%.1f%% active, %.1f tokens worth, elastic_vmm=%d, dual_stream=%d)\n", __func__,
++                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots_active, g.n_slots,
++                        100.0*g.n_slots_active/(g.layers.size()*g.ref[0]->ne[2]),
++                        (double) g.n_slots_active/(g.layers.size()*n_expert_used),
++                        g.is_vmm ? 1 : 0, use_dual_stream ? 1 : 0);
+                 }
+             }
+         }
+@@ -858,7 +1031,7 @@ struct llama_moe_cache::impl {
+         const layer & l = layers[il];
+ 
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
++        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots_active) {
+             return nullptr;
+         }
+         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
+@@ -1019,21 +1192,35 @@ struct llama_moe_cache::impl {
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+         // stage pageable host weights through pinned memory so cudaMemcpyAsync runs as true non-blocking PCIe DMA
++        // when dual-stream is enabled, H2D DMA runs on moe_copy_stream concurrently with Shared FFN on main stream
++        const auto & hooks = get_cuda_hooks();
++        static const size_t dual_min_fills = []() -> size_t {
++            if (const char * env = getenv("QLOTH_MOE_DUAL_STREAM_MIN_FILLS"); env != nullptr && env[0] != '\0') {
++                return (size_t) std::max(1L, std::strtol(env, nullptr, 10));
++            }
++            return 4;
++        }();
++        const bool dual_stream = use_dual_stream && fills.size() >= dual_min_fills && hooks.moe_set_async != nullptr && hooks.moe_mark_done != nullptr;
++        bool dual_stream_used = false;
+         size_t bytes = 0;
+         size_t stage_off = 0;
+         auto upload_async = [&](ggml_tensor * dst_tensor, const void * src_ptr, size_t dst_off, size_t sz, bool src_pinned) {
+-            if (src_pinned || d.staging_ptr == nullptr || sz > d.staging_size) {
+-                ggml_backend_tensor_set_async(backend, dst_tensor, src_ptr, dst_off, sz);
+-                return;
++            const void * upload_src = src_ptr;
++            if (!src_pinned && d.staging_ptr != nullptr && sz <= d.staging_size) {
++                if (stage_off + sz > d.staging_size) {
++                    ggml_backend_synchronize(backend);
++                    stage_off = 0;
++                }
++                uint8_t * dst_stage = d.staging_ptr + stage_off;
++                std::memcpy(dst_stage, src_ptr, sz);
++                upload_src = dst_stage;
++                stage_off = GGML_PAD(stage_off + sz, 64);
+             }
+-            if (stage_off + sz > d.staging_size) {
+-                ggml_backend_synchronize(backend);
+-                stage_off = 0;
++            if (dual_stream && hooks.moe_set_async(backend, dst_tensor, upload_src, dst_off, sz)) {
++                dual_stream_used = true;
++                return;
+             }
+-            uint8_t * dst_stage = d.staging_ptr + stage_off;
+-            std::memcpy(dst_stage, src_ptr, sz);
+-            ggml_backend_tensor_set_async(backend, dst_tensor, dst_stage, dst_off, sz);
+-            stage_off = GGML_PAD(stage_off + sz, 64);
++            ggml_backend_tensor_set_async(backend, dst_tensor, upload_src, dst_off, sz);
+         };
+ 
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+@@ -1060,6 +1247,9 @@ struct llama_moe_cache::impl {
+                 i += n;
+             }
+         }
++        if (dual_stream_used) {
++            hooks.moe_mark_done(backend);
++        }
+ 
+         stats & st = n_ids <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -1073,6 +1263,136 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
++    size_t shrink_by_bytes(size_t need_bytes) {
++        const auto & hooks = get_cuda_hooks();
++        if (need_bytes == 0 || hooks.vmm_shrink == nullptr) {
++            return 0;
++        }
++        size_t total_freed = 0;
++        for (group & g : groups) {
++            if (!g.is_vmm || g.n_slots_active <= g.n_slots_min) {
++                continue;
++            }
++            size_t slot_bytes = 0;
++            for (const ggml_tensor * bank : g.banks) {
++                slot_bytes += bank->nb[2];
++            }
++            if (slot_bytes == 0) {
++                continue;
++            }
++            // Add 32 MiB cushion so VMM chunk rounding still frees at least need_bytes
++            const int32_t drop = (int32_t) ((need_bytes - std::min(need_bytes, total_freed) + slot_bytes - 1) / slot_bytes) + 16;
++            const int32_t new_active = std::max(g.n_slots_min, g.n_slots_active - drop);
++            if (new_active >= g.n_slots_active) {
++                continue;
++            }
++            ggml_backend_synchronize(devices[g.id].backend);
++            g.lru.resize_active_slots(new_active);
++            g.n_slots_active = new_active;
++            size_t group_freed = 0;
++            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++                const size_t target_bytes = (size_t) (new_active + 1) * g.banks[ip]->nb[2];
++                group_freed += hooks.vmm_shrink(g.vmm_bank_bufs[ip].get(), target_bytes);
++            }
++            if (group_freed > 0) {
++                total_freed += group_freed;
++                devices[g.id].buf_size = devices[g.id].buf_size > group_freed ? (devices[g.id].buf_size - group_freed) : 0;
++                LLAMA_LOG_INFO("qloth_elastic_moe: shrunk MoE cache -> %d/%d slots (freed %.1f MiB, committed %.1f MiB)\n",
++                        g.n_slots_active, g.n_slots, group_freed / 1024.0 / 1024.0, committed_bytes() / 1024.0 / 1024.0);
++            }
++            if (total_freed >= need_bytes) {
++                break;
++            }
++        }
++        return total_freed;
++    }
++
++    size_t expand_by_bytes(size_t avail_bytes) {
++        const auto & hooks = get_cuda_hooks();
++        if (avail_bytes < 64ULL * 1024ULL * 1024ULL || hooks.vmm_ensure == nullptr || hooks.vmm_committed == nullptr) {
++            return 0;
++        }
++        size_t total_added = 0;
++        for (group & g : groups) {
++            if (!g.is_vmm || g.n_slots_active >= g.n_slots) {
++                continue;
++            }
++            size_t slot_bytes = 0;
++            for (const ggml_tensor * bank : g.banks) {
++                slot_bytes += bank->nb[2];
++            }
++            if (slot_bytes == 0) {
++                continue;
++            }
++            const size_t rem = avail_bytes > total_added ? (avail_bytes - total_added) : 0;
++            const int32_t add = (int32_t) (rem / slot_bytes);
++            if (add < 16) {
++                continue;
++            }
++            const int32_t new_active = std::min(g.n_slots, g.n_slots_active + add);
++            std::vector<size_t> old_committed(g.banks.size());
++            bool ok = true;
++            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++                old_committed[ip] = hooks.vmm_committed(g.vmm_bank_bufs[ip].get());
++                const size_t req = (size_t) (new_active + 1) * g.banks[ip]->nb[2];
++                if (!hooks.vmm_ensure(g.vmm_bank_bufs[ip].get(), req)) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (!ok) {
++                // Roll back partial commits on failure
++                if (hooks.vmm_shrink) {
++                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++                        hooks.vmm_shrink(g.vmm_bank_bufs[ip].get(), old_committed[ip]);
++                    }
++                }
++                break;
++            }
++            size_t group_added = 0;
++            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++                const size_t cur = hooks.vmm_committed(g.vmm_bank_bufs[ip].get());
++                if (cur > old_committed[ip]) {
++                    group_added += (cur - old_committed[ip]);
++                }
++            }
++            g.lru.resize_active_slots(new_active);
++            g.n_slots_active = new_active;
++            total_added += group_added;
++            devices[g.id].buf_size += group_added;
++            LLAMA_LOG_INFO("qloth_elastic_moe: expanded MoE cache -> %d/%d slots (+%.1f MiB, committed %.1f MiB)\n",
++                    g.n_slots_active, g.n_slots, group_added / 1024.0 / 1024.0, committed_bytes() / 1024.0 / 1024.0);
++        }
++        return total_added;
++    }
++
++    bool can_expand() const {
++        for (const group & g : groups) {
++            if (g.is_vmm && g.n_slots_active < g.n_slots) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    size_t committed_bytes() const {
++        const auto & hooks = get_cuda_hooks();
++        size_t total = 0;
++        for (const device & d : devices) {
++            if (d.buf) {
++                total += ggml_backend_buffer_get_size(d.buf.get());
++            }
++        }
++        for (const group & g : groups) {
++            if (g.is_vmm) {
++                for (const auto & vbuf : g.vmm_bank_bufs) {
++                    total += hooks.vmm_committed ? hooks.vmm_committed(vbuf.get()) : ggml_backend_buffer_get_size(vbuf.get());
++                }
++            }
++        }
++        return total;
++    }
++
+     void log_stats() const {
+         auto log = [](const char * name, const stats & st) {
+             const size_t n = st.hits + st.misses;
+@@ -1090,8 +1410,8 @@ struct llama_moe_cache::impl {
+     }
+ };
+ 
+-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
++llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t virtual_size) :
++    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, virtual_size)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+@@ -1191,10 +1511,19 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+ }
+ 
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
++    const auto & hooks = get_cuda_hooks();
+     std::map<ggml_backend_buffer_type_t, size_t> res;
+     for (const auto & d : pimpl->devices) {
+         if (d.buf) {
+-            res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
++            res[ggml_backend_buffer_get_type(d.buf.get())] += ggml_backend_buffer_get_size(d.buf.get());
++        }
++    }
++    for (const auto & g : pimpl->groups) {
++        if (g.is_vmm) {
++            for (const auto & vbuf : g.vmm_bank_bufs) {
++                res[ggml_backend_buffer_get_type(vbuf.get())] += hooks.vmm_committed
++                    ? hooks.vmm_committed(vbuf.get()) : ggml_backend_buffer_get_size(vbuf.get());
++            }
+         }
+     }
+     if (pimpl->buf_host) {
+@@ -1202,3 +1531,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+     }
+     return res;
+ }
++
++size_t llama_moe_cache::shrink_by_bytes(size_t need_bytes) {
++    return pimpl->shrink_by_bytes(need_bytes);
++}
++
++size_t llama_moe_cache::expand_by_bytes(size_t avail_bytes) {
++    return pimpl->expand_by_bytes(avail_bytes);
++}
++
++bool llama_moe_cache::can_expand() const {
++    return pimpl->can_expand();
++}
++
++size_t llama_moe_cache::committed_bytes() const {
++    return pimpl->committed_bytes();
++}
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index e2e9ada..9d33f87 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -42,7 +42,8 @@ class llama_moe_cache {
+ public:
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
++    // virtual_size (> size) reserves larger CUDA VMM virtual address space so the cache can dynamically expand later
++    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t virtual_size = 0);
+     ~llama_moe_cache();
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+@@ -71,6 +72,12 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
++    // qloth elastic CUDA VMM resize API: shrink to yield VRAM to growing KV or games, expand when VRAM frees up
++    size_t shrink_by_bytes(size_t need_bytes);
++    size_t expand_by_bytes(size_t avail_bytes);
++    bool   can_expand() const;
++    size_t committed_bytes() const;
++
+ private:
+     struct impl;
+     std::unique_ptr<impl> pimpl;
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index de3285f..c99bacf 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -507,7 +507,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+                     1.0f,
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                     il, logits,
+-                    model.layers[il].ffn_gate_up_exps);
++                    model.layers[il].ffn_gate_up_exps,
++                    nullptr, // selected_experts_in
++                    nullptr, // post_exp_norm
++                    1e-5f,
++                    cur_mlp); // overlap Shared FFN compute with MoE cache async H2D DMA
+             cur_moe = build_norm(cur_moe,
+                     model.layers[il].ffn_post_norm_2, nullptr,
+                     LLM_NORM_RMS, il);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 467e179..bee2460 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14965,7 +14965,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
+ 
+     // qloth k_eq_v (Gemma 4 global layers): K row = [V 512 | K_rope 128], V is a prefix view of K, 2 KV heads, GQA 8
+-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+         for (int kv : {512, 4096}) {
+             for (int nb : {1, 2, 3, 8, 32, 75}) {
+                 test_cases.emplace_back(new test_flash_attn_ext(640, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));

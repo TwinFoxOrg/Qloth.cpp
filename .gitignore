@@ -1,0 +1,10 @@
+bin/
+build/
+*.gguf
+*.bin
+*.so
+*.so.*
+__pycache__/
+*.py[cod]
+.env
+.DS_Store

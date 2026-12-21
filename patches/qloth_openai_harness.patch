@@ -1,0 +1,861 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 9e810d6..71688a2 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -421,7 +421,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+             msg.role = message.at("role");
+ 
+             auto has_content    = message.contains("content");
+-            auto has_tool_calls = message.contains("tool_calls");
++            auto has_tool_calls = message.contains("tool_calls") && !message.at("tool_calls").is_null();
+             if (has_content) {
+                 const auto & content = message.at("content");
+                 if (content.is_string()) {
+@@ -433,11 +433,15 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+                         }
+                         const auto & type = part.at("type");
+                         common_chat_msg_content_part msg_part;
+-                        msg_part.type = type;
+-                        if (type == "text" || type == "media_marker") {
+-                            msg_part.text = part.at("text");
++                        if (type == "text" || type == "media_marker" || type == "input_text" || type == "output_text") {
++                            msg_part.type = (type == "media_marker") ? "media_marker" : "text";
++                            msg_part.text = part.value("text", std::string());
++                        } else if (type == "refusal") {
++                            msg_part.type = "text";
++                            msg_part.text = part.value("refusal", std::string());
+                         } else if (type == "tool_reference") {
+                             // names a request tool, the template renders its definition
++                            msg_part.type = "tool_reference";
+                             msg_part.name = part.at("name");
+                         } else {
+                             throw std::invalid_argument("Unsupported content part type: " + type.dump());
+@@ -467,31 +471,36 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+                     if (!fc.contains("name")) {
+                         throw std::invalid_argument("Missing tool call name: " + tool_call.dump());
+                     }
+-                    tc.name           = fc.at("name");
+-                    const auto & args = fc.at("arguments");
+-                    if (args.is_string()) {
+-                        tc.arguments = args;
++                    tc.name = fc.at("name");
++                    if (!fc.contains("arguments") || fc.at("arguments").is_null()) {
++                        tc.arguments = "{}";
+                     } else {
+-                        tc.arguments = args.dump();
++                        const auto & args = fc.at("arguments");
++                        if (args.is_string()) {
++                            tc.arguments = args;
++                        } else {
++                            tc.arguments = args.dump();
++                        }
+                     }
+-                    if (tool_call.contains("id")) {
++                    if (tool_call.contains("id") && !tool_call.at("id").is_null()) {
+                         tc.id = tool_call.at("id");
+                     }
+                     msg.tool_calls.push_back(tc);
+                 }
+             }
+-            if (!has_content && !has_tool_calls) {
++            if (!has_content && !has_tool_calls &&
++                !(message.contains("reasoning_content") && !message.at("reasoning_content").is_null())) {
+                 throw std::invalid_argument(
+                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
+                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
+             }
+-            if (message.contains("reasoning_content")) {
++            if (message.contains("reasoning_content") && message.at("reasoning_content").is_string()) {
+                 msg.reasoning_content = message.at("reasoning_content");
+             }
+-            if (message.contains("name")) {
++            if (message.contains("name") && message.at("name").is_string()) {
+                 msg.tool_name = message.at("name");
+             }
+-            if (message.contains("tool_call_id")) {
++            if (message.contains("tool_call_id") && message.at("tool_call_id").is_string()) {
+                 msg.tool_call_id = message.at("tool_call_id");
+             }
+             {
+@@ -731,10 +740,17 @@ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & too
+                     throw std::invalid_argument("Expected 'defer_loading' to be a boolean, got " + defer.dump());
+                 }
+ 
++                const std::string desc = (function.contains("description") && function.at("description").is_string())
++                                             ? function.at("description").get<std::string>()
++                                             : std::string();
++                const json params_obj  = (function.contains("parameters") && function.at("parameters").is_object())
++                                             ? function.at("parameters")
++                                             : json::object();
++
+                 result.push_back({
+                     /* .name = */ function.at("name"),
+-                    /* .description = */ function.value("description", ""),
+-                    /* .parameters = */ function.value("parameters", json::object()).dump(),
++                    /* .description = */ desc,
++                    /* .parameters = */ params_obj.dump(),
+                     /* .defer_loading = */ defer.get<bool>(),
+                 });
+             }
+@@ -1308,16 +1324,37 @@ static void requires_non_null_content(json & messages) {
+ static void func_args_not_string(json & messages) {
+     GGML_ASSERT(messages.is_array());
+     for (auto & message : messages) {
+-        if (message.contains("tool_calls")) {
++        if (message.contains("tool_calls") && message["tool_calls"].is_array()) {
+             for (auto & tool_call : message["tool_calls"]) {
+-                if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
+-                    auto & args = tool_call["function"]["arguments"];
++                if (tool_call.contains("function")) {
++                    auto & fn = tool_call["function"];
++                    if (!fn.contains("arguments") || fn["arguments"].is_null()) {
++                        fn["arguments"] = json::object();
++                        continue;
++                    }
++                    auto & args = fn["arguments"];
+                     if (args.is_string()) {
+-                        try {
+-                            args = json::parse(args.get<std::string>());
+-                        } catch (const std::exception & e) {
+-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
++                        std::string raw = trim_whitespace(args.get<std::string>());
++                        if (raw.empty()) {
++                            args = json::object();
++                        } else {
++                            try {
++                                json parsed = json::parse(raw);
++                                if (parsed.is_null()) {
++                                    args = json::object();
++                                } else if (parsed.is_object()) {
++                                    args = std::move(parsed);
++                                } else {
++                                    args = json{{"value", std::move(parsed)}};
++                                }
++                            } catch (const std::exception & e) {
++                                LOG_WRN("%s: tool call arguments not valid JSON (%s); preserving raw string\n",
++                                        __func__, e.what());
++                                args = json{{"_raw", raw}};
++                            }
+                         }
++                    } else if (!args.is_object()) {
++                        args = json{{"value", std::move(args)}};
+                     }
+                 }
+             }
+diff --git a/common/parsers/gemma4.cpp b/common/parsers/gemma4.cpp
+index ff4dfad..1b7d996 100644
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -137,7 +137,12 @@ class gemma4_schema_parser {
+             }
+         }
+         if (identifier) {
+-            return p_.tag(gemma4::DICT_KEY, name() + p_.literal(":"));
++            return p_.tag(gemma4::DICT_KEY, (
++                name() |
++                (p_.token("<|\"|>") + name() + p_.token("<|\"|>")) |
++                (p_.literal("\"") + name() + p_.literal("\"")) |
++                (p_.literal("'") + name() + p_.literal("'"))
++            ) + p_.literal(":"));
+         }
+ 
+         auto alts = p_.choice();
+@@ -280,14 +285,229 @@ class gemma4_schema_parser {
+     }
+ };
+ 
++static const json * gemma4_resolve_ref(const json & root, const std::string & ref) {
++    if (ref.rfind("#/", 0) != 0) {
++        return nullptr;
++    }
++    const json * cur = &root;
++    size_t pos = 2;
++    while (pos <= ref.size()) {
++        size_t slash = ref.find('/', pos);
++        std::string part = slash == std::string::npos ? ref.substr(pos) : ref.substr(pos, slash - pos);
++        // Unescape JSON Pointer tokens (~1 -> /, ~0 -> ~)
++        for (size_t i = 0; (i = part.find("~1", i)) != std::string::npos; i += 1) {
++            part.replace(i, 2, "/");
++        }
++        for (size_t i = 0; (i = part.find("~0", i)) != std::string::npos; i += 1) {
++            part.replace(i, 2, "~");
++        }
++        if (!cur->is_object() || !cur->contains(part)) {
++            return nullptr;
++        }
++        cur = &cur->at(part);
++        if (slash == std::string::npos) {
++            break;
++        }
++        pos = slash + 1;
++    }
++    return cur;
++}
++
++static json gemma4_normalize_schema_node(const json & node, const json & root, int depth = 0) {
++    if (!node.is_object() || depth > 16) {
++        return node;
++    }
++
++    json out = node;
++
++    // Resolve local $ref (e.g. #/$defs/... or #/definitions/...)
++    if (out.contains("$ref") && out.at("$ref").is_string()) {
++        if (const json * target = gemma4_resolve_ref(root, out.at("$ref").get<std::string>())) {
++            json resolved = gemma4_normalize_schema_node(*target, root, depth + 1);
++            if (resolved.is_object()) {
++                for (const auto & [k, v] : out.items()) {
++                    if (k != "$ref" && !resolved.contains(k)) {
++                        resolved[k] = v;
++                    }
++                }
++                out = std::move(resolved);
++            }
++        }
++        out.erase("$ref");
++    }
++
++    // Flatten Pydantic/Zod anyOf / oneOf unions (especially nullable unions)
++    for (const char * union_key : {"anyOf", "oneOf"}) {
++        if (out.contains(union_key) && out.at(union_key).is_array()) {
++            bool is_nullable = false;
++            std::vector<json> non_null;
++            for (const auto & branch : out.at(union_key)) {
++                json norm_b = gemma4_normalize_schema_node(branch, root, depth + 1);
++                if (norm_b.is_object() && norm_b.value("type", std::string()) == "null") {
++                    is_nullable = true;
++                } else {
++                    non_null.push_back(std::move(norm_b));
++                }
++            }
++            if (is_nullable) {
++                out["nullable"] = true;
++            }
++            if (non_null.size() == 1 && non_null[0].is_object()) {
++                for (const auto & [k, v] : non_null[0].items()) {
++                    if (!out.contains(k)) {
++                        out[k] = v;
++                    }
++                }
++            } else if (!out.contains("type")) {
++                out["type"] = "any";
++            }
++            out.erase(union_key);
++        }
++    }
++
++    // Normalize JSON Schema draft-07 nullable type arrays: ["string", "null"] -> "string" + nullable: true
++    if (out.contains("type") && out.at("type").is_array()) {
++        bool is_nullable = false;
++        std::vector<std::string> types;
++        for (const auto & t : out.at("type")) {
++            if (t.is_string()) {
++                auto s = t.get<std::string>();
++                if (s == "null") {
++                    is_nullable = true;
++                } else {
++                    types.push_back(std::move(s));
++                }
++            }
++        }
++        if (is_nullable) {
++            out["nullable"] = true;
++        }
++        if (types.size() == 1) {
++            out["type"] = types[0];
++        } else {
++            out["type"] = "any";
++        }
++    }
++
++    // Recursively normalize nested object properties and array items
++    if (out.contains("properties") && out.at("properties").is_object()) {
++        json norm_props = json::object();
++        for (const auto & [k, v] : out.at("properties").items()) {
++            norm_props[k] = gemma4_normalize_schema_node(v, root, depth + 1);
++        }
++        out["properties"] = std::move(norm_props);
++    }
++    if (out.contains("items") && out.at("items").is_object()) {
++        out["items"] = gemma4_normalize_schema_node(out.at("items"), root, depth + 1);
++    }
++
++    // Ensure type is a non-empty string so Gemma 4 Jinja template never emits empty type:<|"|><|"|>
++    if (!out.contains("type") || !out.at("type").is_string() || out.at("type").get<std::string>().empty()) {
++        if (out.contains("properties") && out.at("properties").is_object()) {
++            out["type"] = "object";
++        } else if (out.contains("items")) {
++            out["type"] = "array";
++        } else {
++            out["type"] = "any";
++        }
++    }
++
++    return out;
++}
++
++static json gemma4_normalize_tools_for_template(const json & tools) {
++    if (!tools.is_array()) {
++        return tools;
++    }
++    json out = tools;
++    for (auto & tool : out) {
++        if (!tool.is_object() || !tool.contains("function") || !tool.at("function").is_object()) {
++            continue;
++        }
++        auto & fn = tool.at("function");
++        if (!fn.contains("description") || !fn.at("description").is_string()) {
++            fn["description"] = "";
++        }
++        if (fn.contains("parameters") && fn.at("parameters").is_object()) {
++            const json & params = fn.at("parameters");
++            fn["parameters"] = gemma4_normalize_schema_node(params, params, 0);
++        }
++    }
++    return out;
++}
++
++static std::string gemma4_msg_text_only(const json & msg) {
++    if (!msg.contains("content") || msg.at("content").is_null()) {
++        return "";
++    }
++    const auto & c = msg.at("content");
++    if (c.is_string()) {
++        return c.get<std::string>();
++    }
++    if (c.is_array()) {
++        std::string s;
++        for (const auto & part : c) {
++            if (part.is_object() && part.value("type", std::string()) == "text") {
++                if (!s.empty()) {
++                    s += "\n";
++                }
++                s += part.value("text", std::string());
++            }
++        }
++        return s;
++    }
++    return "";
++}
++
++static json gemma4_normalize_messages_for_template(const json & messages) {
++    if (!messages.is_array() || messages.size() < 2) {
++        return messages;
++    }
++    // Count consecutive leading system messages (developer was already mapped to system)
++    size_t lead_sys = 0;
++    while (lead_sys < messages.size() &&
++           messages[lead_sys].is_object() &&
++           messages[lead_sys].value("role", std::string()) == "system") {
++        lead_sys++;
++    }
++    if (lead_sys < 2) {
++        return messages;
++    }
++    std::string merged;
++    for (size_t i = 0; i < lead_sys; ++i) {
++        std::string part = gemma4_msg_text_only(messages[i]);
++        if (!part.empty()) {
++            if (!merged.empty()) {
++                merged += "\n\n";
++            }
++            merged += part;
++        }
++    }
++    json out = json::array();
++    out.push_back({{"role", "system"}, {"content", merged}});
++    for (size_t i = lead_sys; i < messages.size(); ++i) {
++        out.push_back(messages[i]);
++    }
++    return out;
++}
++
+ }  // namespace
+ 
+ common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
+                                                          const autoparser::generation_params & inputs) {
+     common_chat_params data;
+ 
+-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    autoparser::generation_params tmpl_inputs = inputs;
++    tmpl_inputs.messages = gemma4_normalize_messages_for_template(inputs.messages);
++    if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        // Hide tool declarations from the prompt so the model answers in text instead of fighting masked <|tool_call>.
++        tmpl_inputs.tools = json();
++    } else if (inputs.tools.is_array() && !inputs.tools.empty()) {
++        tmpl_inputs.tools = gemma4_normalize_tools_for_template(inputs.tools);
++    }
++
++    data.prompt            = common_chat_template_direct_apply_impl(tmpl, tmpl_inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, tmpl_inputs);
+ 
+     if (inputs.add_generation_prompt && string_ends_with(data.prompt.str(), "<turn|>\n")) {
+         // This may happen if the model generates content + tool_call, the
+@@ -330,7 +550,9 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto tools_enabled       = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto forbid_tool_calls   = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && !has_response_format;
++    auto include_grammar     = has_response_format || tools_enabled || forbid_tool_calls;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+ 
+     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+@@ -339,8 +561,8 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+         auto channel_end = p.token("<channel|>");
+         auto think_start = channel_start + p.literal("thought");
+         auto tool_call_start = p.token("<|tool_call>");
+-        // the model may start a tool call before closing the thought channel
+-        auto think_end = channel_end | p.peek(tool_call_start);
++        // the model may start a tool call before closing the thought channel (unless tool calls are forbidden)
++        auto think_end = forbid_tool_calls ? channel_end : (channel_end | p.peek(tool_call_start));
+ 
+         if (extract_reasoning) {
+             p.rule("thought", think_start + p.space() + p.reasoning(p.until(channel_end | tool_call_start)) + think_end);
+@@ -351,19 +573,19 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+         auto consume_empty_channels = p.gbnf(p.zero_or_more(channel_start + p.negate(p.literal("thought"))), "");
+         auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
+ 
+-        if (has_response_format) {
++        if (has_response_format && !tools_enabled) {
+             auto response_format = p.literal("```json") <<
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
+                 p.literal("```");
+             return start + p.optional(thought) + response_format;
+         }
+ 
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        if (tools_enabled) {
+             gemma4_value_rules(p);
+ 
+             auto tool_choice = p.choice();
+ 
+-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
++            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+ 
+@@ -387,7 +609,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+ 
+             auto tool_call_rest = p.literal("call:") + tool_choice + p.token("<tool_call|>");
+             auto tool_call      = p.rule("tool-call", tool_call_start + tool_call_rest);
+-            auto more           = inputs.parallel_tool_calls ? p.zero_or_more(tool_call) : p.eps();
++            auto more           = inputs.parallel_tool_calls ? p.zero_or_more(p.space() + tool_call) : p.eps();
+ 
+             auto tool_calls = p.trigger_rule("tool-calls", tool_call_start, tool_call_rest + more);
+ 
+@@ -395,6 +617,13 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+                 return start + thought + tool_calls;
+             }
+ 
++            if (has_response_format) {
++                auto response_format = p.literal("```json") <<
++                    p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
++                    p.literal("```");
++                return start + p.optional(thought) + (tool_calls | response_format);
++            }
++
+             auto scan_to_toolcall = p.rule("scan-to-toolcall", p.until(tool_call_start));
+             auto content = p.rule("content", p.content(p.until(channel_start | channel_end | tool_call_start)));
+             auto message = p.rule("message", thought + content);
+@@ -411,9 +640,19 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+ 
+     if (include_grammar) {
+         data.grammar_lazy = false;
+-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+-            data.parser.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
+-        });
++        if (forbid_tool_calls) {
++            // Forbid only <|tool_call> while keeping normal thinking/content tokens unconstrained.
++            auto no_tools = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
++                return p.until(p.token("<|tool_call>"));
++            });
++            data.grammar = build_grammar([&](const common_grammar_builder & builder) {
++                no_tools.build_grammar(builder, false);
++            });
++        } else {
++            data.grammar = build_grammar([&](const common_grammar_builder & builder) {
++                data.parser.build_grammar(builder, !(has_response_format || (tools_enabled && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
++            });
++        }
+     }
+ 
+     return data;
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index 1724a67..c58f6b4 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -43,10 +43,15 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+     std::vector<json> chatcmpl_messages;
+ 
+     if (response_body.contains("instructions")) {
+-        chatcmpl_messages.push_back({
+-            {"role",    "system"},
+-            {"content", json_value(response_body, "instructions", std::string())},
+-        });
++        if (response_body.at("instructions").is_string()) {
++            const std::string instr = response_body.at("instructions").get<std::string>();
++            if (!instr.empty()) {
++                chatcmpl_messages.push_back({
++                    {"role",    "system"},
++                    {"content", instr},
++                });
++            }
++        }
+         chatcmpl_body.erase("instructions");
+     }
+ 
+@@ -133,8 +138,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+                 chatcmpl_messages.push_back(item);
+             } else if (exists_and_is_string(item, "role") &&
+                 item.at("role") == "assistant" &&
+-                exists_and_is_string(item, "type") &&
+-                item.at("type") == "message"
++                (!item.contains("type") || (exists_and_is_string(item, "type") && item.at("type") == "message"))
+             ) {
+                 // #responses_create-input-input_item_list-item-output_message
+                 auto chatcmpl_content = json::array();
+@@ -186,16 +190,24 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+                     item["content"] = chatcmpl_content;
+                     chatcmpl_messages.push_back(item);
+                 }
+-            } else if (exists_and_is_string(item, "arguments") &&
+-                exists_and_is_string(item, "call_id") &&
++            } else if (exists_and_is_string(item, "call_id") &&
+                 exists_and_is_string(item, "name") &&
+                 exists_and_is_string(item, "type") &&
+                 item.at("type") == "function_call"
+             ) {
+                 // #responses_create-input-input_item_list-item-function_tool_call
++                std::string fc_args = "{}";
++                if (item.contains("arguments") && !item.at("arguments").is_null()) {
++                    fc_args = item.at("arguments").is_string()
++                        ? item.at("arguments").get<std::string>()
++                        : item.at("arguments").dump();
++                    if (fc_args.empty()) {
++                        fc_args = "{}";
++                    }
++                }
+                 json tool_call = {
+                     {"function", json {
+-                        {"arguments", item.at("arguments")},
++                        {"arguments", fc_args},
+                         {"name",      item.at("name")},
+                     }},
+                     {"id",   item.at("call_id")},
+@@ -254,30 +266,35 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+                         {"tool_call_id", item.at("call_id")},
+                     });
+                 }
+-            } else if (exists_and_is_array(item, "summary") &&
+-                exists_and_is_string(item, "type") &&
++            } else if (exists_and_is_string(item, "type") &&
+                 item.at("type") == "reasoning") {
+                 // #responses_create-input-input_item_list-item-reasoning
+-
+-                if (!exists_and_is_array(item, "content")) {
+-                    throw std::invalid_argument("item['content'] is not an array");
+-                }
+-                if (item.at("content").empty()) {
+-                    throw std::invalid_argument("item['content'] is empty");
+-                }
+-                if (!exists_and_is_string(item.at("content")[0], "text")) {
+-                    throw std::invalid_argument("item['content']['text'] is not a string");
++                std::string reasoning_text;
++                if (exists_and_is_array(item, "content") && !item.at("content").empty() &&
++                    exists_and_is_string(item.at("content")[0], "text")) {
++                    reasoning_text = item.at("content")[0].at("text").get<std::string>();
++                } else if (exists_and_is_array(item, "summary")) {
++                    for (const auto & s : item.at("summary")) {
++                        if (exists_and_is_string(s, "text")) {
++                            if (!reasoning_text.empty()) {
++                                reasoning_text += "\n";
++                            }
++                            reasoning_text += s.at("text").get<std::string>();
++                        }
++                    }
+                 }
+ 
+-                if (merge_prev) {
+-                    auto & prev_msg = chatcmpl_messages.back();
+-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
+-                } else {
+-                    chatcmpl_messages.push_back(json {
+-                        {"role", "assistant"},
+-                        {"content", json::array()},
+-                        {"reasoning_content", item.at("content")[0].at("text")},
+-                    });
++                if (!reasoning_text.empty()) {
++                    if (merge_prev) {
++                        auto & prev_msg = chatcmpl_messages.back();
++                        prev_msg["reasoning_content"] = reasoning_text;
++                    } else {
++                        chatcmpl_messages.push_back(json {
++                            {"role", "assistant"},
++                            {"content", json::array()},
++                            {"reasoning_content", reasoning_text},
++                        });
++                    }
+                 }
+             } else {
+                 throw std::invalid_argument("Cannot determine type of 'item'");
+@@ -290,51 +307,91 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+     chatcmpl_body["messages"] = chatcmpl_messages;
+ 
+     if (response_body.contains("tools")) {
+-        const json chatcmpl_tools = server_chat_convert_responses_tools(response_body.at("tools"));
+         chatcmpl_body.erase("tools");
+-        if (!chatcmpl_tools.empty()) {
+-            chatcmpl_body["tools"] = chatcmpl_tools;
++        if (!response_body.at("tools").is_null()) {
++            const json chatcmpl_tools = server_chat_convert_responses_tools(response_body.at("tools"));
++            if (!chatcmpl_tools.empty()) {
++                chatcmpl_body["tools"] = chatcmpl_tools;
++            }
++        }
++    }
++
++    if (response_body.contains("tool_choice")) {
++        const json & tc = response_body.at("tool_choice");
++        if (tc.is_null()) {
++            chatcmpl_body.erase("tool_choice");
++        } else if (tc.is_object()) {
++            const std::string tc_type = json_value(tc, "type", std::string());
++            if (tc_type == "function" && tc.contains("name") && tc.at("name").is_string() && !tc.contains("function")) {
++                chatcmpl_body["tool_choice"] = json {
++                    {"type", "function"},
++                    {"function", {{"name", tc.at("name")}}},
++                };
++            } else if (tc_type == "allowed_tools" && tc.contains("tools") && tc.at("tools").is_array() && !tc.contains("allowed_tools")) {
++                json mapped_tools = json::array();
++                for (const auto & t : tc.at("tools")) {
++                    if (t.is_object() && json_value(t, "type", std::string()) == "function" &&
++                        t.contains("name") && t.at("name").is_string() && !t.contains("function")) {
++                        mapped_tools.push_back({{"type", "function"}, {"function", {{"name", t.at("name")}}}});
++                    } else {
++                        mapped_tools.push_back(t);
++                    }
++                }
++                chatcmpl_body["tool_choice"] = json {
++                    {"type", "allowed_tools"},
++                    {"allowed_tools", {
++                        {"mode",  json_value(tc, "mode", std::string("auto"))},
++                        {"tools", mapped_tools},
++                    }},
++                };
++            }
+         }
+     }
+ 
+     if (response_body.contains("max_output_tokens")) {
+         chatcmpl_body.erase("max_output_tokens");
+-        chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
++        if (!response_body.at("max_output_tokens").is_null()) {
++            chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
++        }
+     }
+ 
+     if (response_body.contains("reasoning")) {
+         // Only "effort" is handled so far
+-        const json & reasoning = response_body.at("reasoning");
+-        if (reasoning.contains("effort")) {
+-            chatcmpl_body["reasoning_effort"] = reasoning.at("effort");
++        if (response_body.at("reasoning").is_object()) {
++            const json & reasoning = response_body.at("reasoning");
++            if (reasoning.contains("effort") && reasoning.at("effort").is_string()) {
++                chatcmpl_body["reasoning_effort"] = reasoning.at("effort");
++            }
+         }
+         chatcmpl_body.erase("reasoning");
+     }
+ 
+     if (response_body.contains("text")) {
+-        const json & text = response_body.at("text");
+-        if (!text.is_object()) {
+-            throw std::invalid_argument("'text' must be an object");
+-        }
+-
+         chatcmpl_body.erase("text");
+-        if (text.contains("format")) {
+-            const json & format = text.at("format");
+-            if (!format.is_object()) {
+-                throw std::invalid_argument("'text.format' must be an object");
++        if (!response_body.at("text").is_null()) {
++            const json & text = response_body.at("text");
++            if (!text.is_object()) {
++                throw std::invalid_argument("'text' must be an object");
+             }
+ 
+-            const std::string type = json_value(format, "type", std::string());
+-            if (type == "json_schema") {
+-                chatcmpl_body["response_format"] = {
+-                    {"type", "json_schema"},
+-                    {"json_schema", format},
+-                };
+-                chatcmpl_body["response_format"]["json_schema"].erase("type");
+-            } else if (type == "json_object" || type == "text") {
+-                chatcmpl_body["response_format"] = format;
+-            } else if (!type.empty()) {
+-                throw std::invalid_argument("'text.format.type' must be one of 'text', 'json_object', or 'json_schema'");
++            if (text.contains("format") && !text.at("format").is_null()) {
++                const json & format = text.at("format");
++                if (!format.is_object()) {
++                    throw std::invalid_argument("'text.format' must be an object");
++                }
++
++                const std::string type = json_value(format, "type", std::string());
++                if (type == "json_schema") {
++                    chatcmpl_body["response_format"] = {
++                        {"type", "json_schema"},
++                        {"json_schema", format},
++                    };
++                    chatcmpl_body["response_format"]["json_schema"].erase("type");
++                } else if (type == "json_object" || type == "text") {
++                    chatcmpl_body["response_format"] = format;
++                } else if (!type.empty()) {
++                    throw std::invalid_argument("'text.format.type' must be one of 'text', 'json_object', or 'json_schema'");
++                }
+             }
+         }
+     }
+@@ -624,8 +681,23 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+             std::string type = json_value(tc, "type", std::string());
+             if (type == "auto") {
+                 oai_body["tool_choice"] = "auto";
+-            } else if (type == "any" || type == "tool") {
++            } else if (type == "none") {
++                oai_body["tool_choice"] = "none";
++            } else if (type == "any") {
+                 oai_body["tool_choice"] = "required";
++            } else if (type == "tool") {
++                std::string name = json_value(tc, "name", std::string());
++                if (!name.empty()) {
++                    oai_body["tool_choice"] = json {
++                        {"type", "function"},
++                        {"function", {{"name", name}}},
++                    };
++                } else {
++                    oai_body["tool_choice"] = "required";
++                }
++            }
++            if (json_value(tc, "disable_parallel_tool_use", false)) {
++                oai_body["parallel_tool_calls"] = false;
+             }
+         }
+     }
+@@ -650,12 +722,23 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+     }
+ 
+     // Handle Anthropic-specific thinking param
+-    if (body.contains("thinking")) {
+-        json thinking = json_value(body, "thinking", json::object());
++    if (body.contains("thinking") && body.at("thinking").is_object()) {
++        json thinking = body.at("thinking");
+         std::string thinking_type = json_value(thinking, "type", std::string());
+         if (thinking_type == "enabled") {
+             int budget_tokens = json_value(thinking, "budget_tokens", 10000);
+             oai_body["thinking_budget_tokens"] = budget_tokens;
++            if (!oai_body.contains("chat_template_kwargs") || !oai_body.at("chat_template_kwargs").is_object()) {
++                oai_body["chat_template_kwargs"] = json::object();
++            }
++            oai_body["chat_template_kwargs"]["enable_thinking"] = true;
++        } else if (thinking_type == "adaptive") {
++            if (!oai_body.contains("chat_template_kwargs") || !oai_body.at("chat_template_kwargs").is_object()) {
++                oai_body["chat_template_kwargs"] = json::object();
++            }
++            oai_body["chat_template_kwargs"]["enable_thinking"] = true;
++        } else if (thinking_type == "disabled") {
++            oai_body["reasoning_effort"] = "none";
+         }
+     }
+ 
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 8bceea6..d27260c 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1495,10 +1495,12 @@ json oaicompat_chat_params_parse(
+ {
+     json llama_params;
+ 
+-    auto tools = json_value(body, "tools", json());
++    auto tools = (body.contains("tools") && !body.at("tools").is_null()) ? body.at("tools") : json();
+     auto has_tools = tools.is_array() && !tools.empty();
+     auto stream = json_value(body, "stream", false);
+-    auto tool_choice = json_value(body, "tool_choice", json("auto"));
++    auto tool_choice = (body.contains("tool_choice") && !body.at("tool_choice").is_null())
++        ? body.at("tool_choice")
++        : json("auto");
+ 
+     if (!opt.use_jinja) {
+         if (has_tools) {
+@@ -1512,8 +1514,10 @@ json oaicompat_chat_params_parse(
+     // Handle "stop" field
+     if (body.contains("stop") && body.at("stop").is_string()) {
+         llama_params["stop"] = json::array({body.at("stop").get<std::string>()});
++    } else if (body.contains("stop") && body.at("stop").is_array()) {
++        llama_params["stop"] = body.at("stop");
+     } else {
+-        llama_params["stop"] = json_value(body, "stop", json::array());
++        llama_params["stop"] = json::array();
+     }
+ 
+     auto json_schema = json_value(body, "json_schema", json());
+@@ -1523,8 +1527,8 @@ json oaicompat_chat_params_parse(
+     }
+ 
+     // Handle "response_format" field
+-    if (body.contains("response_format")) {
+-        json response_format      = json_value(body, "response_format", json::object());
++    if (body.contains("response_format") && body.at("response_format").is_object()) {
++        json response_format      = body.at("response_format");
+         std::string response_type = json_value(response_format, "type", std::string());
+         if (response_type == "json_object") {
+             if (response_format.contains("schema") || json_schema.empty()) {
+@@ -1589,7 +1593,9 @@ json oaicompat_chat_params_parse(
+     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
+     inputs.grammar                = grammar;
+     inputs.use_jinja              = opt.use_jinja;
+-    inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
++    inputs.parallel_tool_calls    = (body.contains("parallel_tool_calls") && body.at("parallel_tool_calls").is_boolean())
++        ? body.at("parallel_tool_calls").get<bool>()
++        : caps.at("supports_parallel_tool_calls").get<bool>();
+     inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
+     inputs.continue_final_message = body.contains("continue_final_message") ?
+         common_chat_continuation_parse(body.at("continue_final_message")) :
+@@ -1639,9 +1645,15 @@ json oaicompat_chat_params_parse(
+         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+     }
+ 
+-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
+-    if (body.contains("reasoning_effort")) {
+-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
++    // Parse the OAI "reasoning_effort" field (or nested "reasoning": {"effort": ...}); "none" disables reasoning.
++    std::string reasoning_effort;
++    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
++        reasoning_effort = body.at("reasoning_effort").get<std::string>();
++    } else if (body.contains("reasoning") && body.at("reasoning").is_object() &&
++               body.at("reasoning").contains("effort") && body.at("reasoning").at("effort").is_string()) {
++        reasoning_effort = body.at("reasoning").at("effort").get<std::string>();
++    }
++    if (!reasoning_effort.empty()) {
+         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+         if (reasoning_effort == "none") {
+             inputs.enable_thinking = false;
+@@ -1651,11 +1663,14 @@ json oaicompat_chat_params_parse(
+             } else {
+                 inputs.chat_template_kwargs.erase("reasoning_effort");
+             }
+-        } else if (!reasoning_effort.empty()) {
++        } else {
+             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
+             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
+                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+             }
++            if (enable_thinking_kwarg.empty()) {
++                inputs.enable_thinking = true;
++            }
+             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+         }
+     }

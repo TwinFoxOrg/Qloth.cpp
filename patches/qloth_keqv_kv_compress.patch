@@ -1,0 +1,555 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 4848fb9..3a7c755 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -94,6 +94,11 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 32, 128, 2,  32, 160, 128, 128, 1, false);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 64, 256, 1,  32, 160, 128, 128, 1, false);
+ 
++    // qloth k_eq_v (Gemma 4 global layers): K row = [V 512 | K_rope 128], V is a prefix view of K, GQA 8, ncols <= 32
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE(640, 512,  8,  64, 4,  32, 320, 256, 128, 1, false);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE(640, 512, 16,  64, 4,  32, 320, 256, 128, 1, false);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE(640, 512, 32, 128, 2,  32, 160, 128, 128, 1, false);
++
+     return fattn_mma_config(32, 1, 0, 0, 0, 0, 0, false);
+ }
+ 
+@@ -2169,7 +2174,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
+     const int nwarps         = nthreads / warp_size_host;
+ 
+-    constexpr bool V_is_K_view = DKQ == 576; // Guaranteed by the kernel selection logic in fattn.cu
++    constexpr bool V_is_K_view = DKQ == 576 || DKQ == 640; // Guaranteed by the kernel selection logic in fattn.cu
+     constexpr int  DKQp        = GGML_PAD(DKQ, 16);
+ 
+     // KV tile strides must match flash_attn_ext_f16_iter / _process_tile.
+@@ -2317,6 +2322,11 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ 
++// qloth k_eq_v (Gemma 4 global layers, DKQ=640, DV=512 as a prefix view of K), GQA=8-only build:
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++extern DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++
+ // Mistral Small 4 (DKQ=320, DV=256), GQA=32-only build:
+ extern DECL_FATTN_MMA_F16_CASE(320, 256,  1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(320, 256,  2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 349fd3c..60383e8 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -417,6 +417,18 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512,  4, type_K, type_V>(ctx, dst);
+             }
+         } break;
++        case 640: {
++            // qloth k_eq_v (Gemma 4 global layers): only ncols2 = 8 and ncols <= 32 are compiled
++            GGML_ASSERT(V->ne[0] == 512);
++            GGML_ASSERT(Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0);
++            if (Q->ne[1] <= 1) {
++                ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 1, 8, type_K, type_V>(ctx, dst);
++            } else if (Q->ne[1] <= 2) {
++                ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 2, 8, type_K, type_V>(ctx, dst);
++            } else {
++                ggml_cuda_flash_attn_ext_mma_f16_case<640, 512, 4, 8, type_K, type_V>(ctx, dst);
++            }
++        } break;
+         default:
+             GGML_ABORT("fatal error");
+     }
+@@ -733,6 +745,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+             break;
++        case 640: {
++            // qloth k_eq_v: MMA kernel only (NVIDIA Turing+), V must be the prefix view of K
++            const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++            if (V->ne[0] != 512 || !V_is_K_view || !gqa_opt_applies || gqa_ratio % 8 != 0 ||
++                    !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {
++                return BEST_FATTN_KERNEL_NONE;
++            }
++        } break;
+         default:
+             return BEST_FATTN_KERNEL_NONE;
+     }
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_8.cu
+index 6adcac0..af17cf6 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_8.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_8.cu
+@@ -12,3 +12,4 @@ DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(256, 256, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(512, 512, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++DECL_FATTN_MMA_F16_CASE(640, 512, 1, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_8.cu
+index 02e48cc..02154ea 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_8.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_8.cu
+@@ -12,3 +12,4 @@ DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(256, 256, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(512, 512, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++DECL_FATTN_MMA_F16_CASE(640, 512, 2, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_8.cu
+index 8c233b5..15d577f 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_8.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_8.cu
+@@ -12,3 +12,4 @@ DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(256, 256, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(512, 512, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
++DECL_FATTN_MMA_F16_CASE(640, 512, 4, 8, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
+index ff0446c..f677a07 100644
+--- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
++++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
+@@ -114,6 +114,11 @@ for type_k in TYPES_KV_TILE_MMA:
+                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
+                             type_k=type_k, type_v=type_v))
+ 
++                    # qloth k_eq_v (Gemma 4 global layers): MMA-only, GQA 8, ncols <= 32
++                    if ncols2 == 8 and ncols1 <= 4:
++                        f.write(SOURCE_FATTN_MMA_CASE.format(
++                            ncols1=ncols1, ncols2=ncols2, head_size_kq=640, head_size_v=512, type_k=type_k, type_v=type_v))
++
+ for type in TYPES_MMQ:
+     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
+         f.write(SOURCE_MMQ.format(type=type))
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 198548f..eee72d7 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -901,7 +901,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+     // base tensors may not be allocated if there are no non-SWA attention layers
+     if (self_k_idxs && self_k_idxs->buffer) {
+         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
+-        if (self_v_idxs) {
++        if (self_v_idxs && self_v_idxs->buffer) { // no V cache with qloth k_eq_v
+             mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
+         }
+     }
+@@ -912,7 +912,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+     // swa tensors may not be allocated if there are no SWA attention layers
+     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
+         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
+-        if (self_v_idxs_swa) {
++        if (self_v_idxs_swa && self_v_idxs_swa->buffer) {
+             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
+         }
+     }
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index 8e0cf9f..5ab6cd1 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -334,6 +334,18 @@ uint32_t llama_hparams::n_embd_head_k_mla() const {
+     return is_mla() ? n_embd_head_k_mla_impl : n_embd_head_k();
+ }
+ 
++bool llama_hparams::is_keqv(uint32_t il) const {
++    return n_keqv_rot_pairs > 0 && !is_swa(il);
++}
++
++uint32_t llama_hparams::n_embd_head_k_cache(uint32_t il) const {
++    return is_keqv(il) ? n_embd_head_v(il) + 2*n_keqv_rot_pairs : n_embd_head_k(il);
++}
++
++uint32_t llama_hparams::n_embd_k_gqa_cache(uint32_t il) const {
++    return n_embd_head_k_cache(il) * n_head_kv(il);
++}
++
+ uint32_t llama_hparams::n_embd_head_v_mla() const {
+     return is_mla() ? n_embd_head_v_mla_impl : n_embd_head_v();
+ }
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 727159b..85b5cb9 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -102,6 +102,11 @@ struct llama_hparams {
+     uint32_t n_embd_head_k_mla_impl = 0;
+     uint32_t n_embd_head_v_mla_impl = 0;
+ 
++    // qloth k_eq_v (Gemma 4): on non-SWA layers the K cache row of a KV head is C = [V | K_rope],
++    // K_rope = K[0:P] ++ K[n/2:n/2+P] (the 2P NEOX-rotated dims), V is a prefix view of C and there is no V cache
++    // P = n_keqv_rot_pairs, 0 = disabled
++    uint32_t n_keqv_rot_pairs = 0;
++
+     // for WavTokenizer
+     struct llama_hparams_posnet   posnet;
+     struct llama_hparams_convnext convnext;
+@@ -562,6 +567,11 @@ struct llama_hparams {
+     uint32_t n_embd_head_k_mla() const;
+     uint32_t n_embd_head_v_mla() const;
+ 
++    // qloth k_eq_v: K-cache row geometry (== n_embd_head_k / n_embd_k_gqa unless is_keqv(il))
++    bool     is_keqv(uint32_t il) const;
++    uint32_t n_embd_head_k_cache(uint32_t il) const;
++    uint32_t n_embd_k_gqa_cache(uint32_t il) const;
++
+     bool has_kv(uint32_t il) const;
+ 
+     uint32_t kv_source(uint32_t il) const;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index e5f76d9..3ef93ba 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -180,7 +180,7 @@ llama_kv_cache::llama_kv_cache(
+                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
+ 
+                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
+-                        layer_share.k->data, layer_share.v->data);
++                        layer_share.k->data, layer_share.v ? layer_share.v->data : nullptr);
+ 
+                 map_layer_ids[il] = layers.size();
+ 
+@@ -191,13 +191,16 @@ llama_kv_cache::llama_kv_cache(
+             }
+         }
+ 
++        // qloth k_eq_v: the K row is [V | K_rope] and V is a prefix view of it
++        const bool has_v = !is_mla && !hparams.is_keqv(il);
++
+         if (n_embd_head_k_all == 0) {
+-            n_embd_head_k_all = (int32_t) hparams.n_embd_head_k(il);
+-        } else if (n_embd_head_k_all > 0 && n_embd_head_k_all != (int32_t) hparams.n_embd_head_k(il)) {
++            n_embd_head_k_all = (int32_t) hparams.n_embd_head_k_cache(il);
++        } else if (n_embd_head_k_all > 0 && n_embd_head_k_all != (int32_t) hparams.n_embd_head_k_cache(il)) {
+             n_embd_head_k_all = -1;
+         }
+ 
+-        if (!is_mla) {
++        if (has_v) {
+             if (n_embd_head_v_all == 0) {
+                 n_embd_head_v_all = (int32_t) hparams.n_embd_head_v(il);
+             } else if (n_embd_head_v_all > 0 && n_embd_head_v_all != (int32_t) hparams.n_embd_head_v(il)) {
+@@ -206,7 +209,7 @@ llama_kv_cache::llama_kv_cache(
+         }
+ 
+         // [TAG_V_CACHE_VARIABLE]
+-        const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
++        const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa_cache(il);
+         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+ 
+         const char * dev_name = "CPU";
+@@ -228,7 +231,6 @@ llama_kv_cache::llama_kv_cache(
+         }
+ 
+         const bool has_k = true;
+-        const bool has_v = !is_mla;
+ 
+         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+@@ -403,6 +405,15 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+         }
+     }
+ 
++    // qloth k_eq_v: V is a prefix view of the rotated K, so the attention output is un-rotated with the K matrix
++    if (!hparams.is_mla()) {
++        for (auto & layer : layers) {
++            if (!layer.v && layer.k_rot) {
++                layer.v_rot = layer.k_rot;
++            }
++        }
++    }
++
+     for (auto & [buft, ctx] : ctx_map) {
+         auto * buf = attn_rot_bufs.emplace(std::move(ctx), buft, "rotation matrices");
+         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+@@ -1230,6 +1241,10 @@ bool llama_kv_cache::get_can_shift() const {
+     if (hparams.n_pos_per_embd() > 1) {
+         return false;
+     }
++    // qloth k_eq_v: K_rope is stored compacted, the generic K-shift would rotate the wrong dims
++    if (hparams.n_keqv_rot_pairs > 0) {
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -1262,7 +1277,7 @@ ggml_type llama_kv_cache::type_k() const {
+ }
+ 
+ ggml_type llama_kv_cache::type_v() const {
+-    return layers[0].v->type;
++    return layers[0].v ? layers[0].v->type : layers[0].k->type;
+ }
+ 
+ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
+@@ -1466,13 +1481,15 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+     const uint64_t kv_size      = get_size();
+     const uint64_t n_embd_k_gqa = k->ne[0];
+ 
+-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
++    // the row geometry comes from the tensor: a shared layer (MTP assistant) may cache [V | K_rope] (qloth k_eq_v)
++    assert(n_embd_k_gqa % hparams.n_head_kv(il) == 0);
++    const uint64_t n_embd_head_k = n_embd_k_gqa / hparams.n_head_kv(il);
+ 
+     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+ 
+     return ggml_view_4d(ctx, k,
+-            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
+-            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
++            n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
++            ggml_row_size(k->type, n_embd_head_k),
+             ggml_row_size(k->type, n_embd_k_gqa),
+             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
+             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+@@ -1484,6 +1501,24 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
+     auto * v = layers[ikv].v;
+ 
+     const uint64_t kv_size      = get_size();
++
++    if (!v) {
++        // qloth k_eq_v: V is the prefix of the [V | K_rope] K row
++        auto * k = layers[ikv].k;
++
++        const uint64_t n_embd_k_gqa  = k->ne[0];
++        const uint64_t n_embd_head_k = n_embd_k_gqa / hparams.n_head_kv(il);
++
++        GGML_ASSERT(hparams.n_embd_head_v(il) <= n_embd_head_k);
++
++        return ggml_view_4d(ctx, k,
++                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, sinfo.s1 - sinfo.s0 + 1,
++                ggml_row_size(k->type, n_embd_head_k),
++                ggml_row_size(k->type, n_embd_k_gqa),
++                ggml_row_size(k->type, n_embd_k_gqa*kv_size),
++                ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
++    }
++
+     const uint64_t n_embd_v_gqa = v->ne[0];
+ 
+     // [TAG_V_CACHE_VARIABLE]
+@@ -2642,12 +2677,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+     // Iterate and write all the keys first, each row is a cell
+     // Get whole range at a time
+     for (const auto & layer : layers) {
+-        const uint32_t il = layer.il;
+-
+-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+-
+         auto * k = layer.k_stream[cr.strm];
+ 
++        const uint32_t n_embd_k_gqa = k->ne[0];
++
+         // Write key type
+         const int32_t k_type_i = (int32_t) k->type;
+         io.write(&k_type_i, sizeof(k_type_i));
+@@ -2967,10 +3000,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+     for (const auto & layer : layers) {
+         const uint32_t il = layer.il;
+ 
+-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+-
+         auto * k = layer.k_stream[strm];
+ 
++        const uint32_t n_embd_k_gqa = k->ne[0];
++
+         // Read type of key
+         int32_t k_type_i_ref;
+         io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+@@ -3126,12 +3159,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+     const bool is_contiguous = sinfo.is_contiguous();
+ 
+     for (const auto & layer : layers) {
+-        const uint32_t il = layer.il;
+-
+-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+-
+         auto * k = layer.k_stream[strm];
+ 
++        const uint32_t n_embd_k_gqa = k->ne[0];
++
+         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+ 
+         if (is_contiguous) {
+diff --git a/src/models/gemma4-assistant.cpp b/src/models/gemma4-assistant.cpp
+index 6031b51..24c284e 100644
+--- a/src/models/gemma4-assistant.cpp
++++ b/src/models/gemma4-assistant.cpp
+@@ -162,6 +162,14 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
+         Qcur = build_rope(Qcur, inp_pos, il);
+         cb(Qcur, "Qcur_pos", il);
+ 
++        // qloth k_eq_v: the shared global KV of the target caches [V | K_rope] (see llama_model_gemma4::load_arch_tensors)
++        if (!hparams.is_swa(il) && model_other->hparams.n_keqv_rot_pairs > 0) {
++            const int32_t il_kv = model_other->hparams.kv_source(llama_model_n_layer(model_other) - 1);
++            Qcur = llama_model_gemma4::keqv_q(ctx0, Qcur, model_other->layers[il_kv].attn_k_norm, model.layers[il].rope_freqs,
++                    model_other->hparams.n_keqv_rot_pairs);
++            cb(Qcur, "Qcur_keqv", il);
++        }
++
+         cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+                 Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+ 
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 2af261d..eb60af6 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -1,5 +1,8 @@
+ #include "models.h"
+ #include "llama-impl.h"
++#include "llama-mmap.h"
++
++#include <cstdlib>
+ 
+ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
+     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+@@ -40,7 +43,7 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
+     }
+ }
+ 
+-void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
++void llama_model_gemma4::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
+     const uint32_t n_embd_per_layer = hparams.n_embd_per_layer;
+@@ -145,6 +148,88 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
+             layer.per_layer_post_norm  = create_tensor(tn(LLM_TENSOR_PER_LAYER_POST_NORM, "weight", i), {n_embd}, 0);
+         }
+     }
++
++    // qloth k_eq_v: a global layer without v_proj has V = rms_norm(k) and K = rope(k_norm_w * V) with partial NEOX rope,
++    //   so K equals k_norm_w * V on every unrotated dim and the cache only needs C = [V | K_rope] per KV head:
++    //   Q'.C with Q' = [Q * m | Q_rope], m = k_norm_w on unrotated dims and 0 on rotated dims, is exactly Q.K
++    // derived at load time from attn_k_norm + rope_freqs ([1]*P + [1e30]*rest): no GGUF change, opt-in with QLOTH_KEQV=1
++    const char * keqv_env = getenv("QLOTH_KEQV");
++    if (keqv_env && atoi(keqv_env) != 0) {
++        const char * why = nullptr;
++        for (int i = 0; i < n_layer && !why; ++i) {
++            const auto & layer = layers[i];
++            if (hparams.is_swa(i)) {
++                continue;
++            }
++            if (!hparams.has_kv(i)) {
++                if (hparams.is_swa(hparams.kv_source(i))) {
++                    why = "a global layer reuses an SWA KV cache";
++                }
++                continue;
++            }
++            if (layer.wqkv || layer.wv || !layer.attn_k_norm || !layer.rope_freqs) {
++                why = "a global layer has v_proj or no k_norm/rope_freqs";
++            }
++        }
++
++        uint32_t n_rot_pairs = 0;
++        const int il_glob = [&]() { for (int i = 0; i < n_layer; ++i) { if (!hparams.is_swa(i)) { return i; } } return -1; }();
++        if (!why && il_glob < 0) {
++            why = "no global layers";
++        }
++        if (!why) {
++            const auto * w = ml.get_weight(tn(LLM_TENSOR_ROPE_FREQS, "weight", il_glob).str().c_str());
++            const int64_t n_half = hparams.n_embd_head_k(il_glob)/2;
++            if (!w || w->tensor->type != GGML_TYPE_F32 || ggml_nelements(w->tensor) != n_half) {
++                why = "rope_freqs is not F32[n_embd_head/2]";
++            } else {
++                std::vector<float> f(n_half);
++                ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
++                ml.files.at(w->idx)->read_raw(f.data(), f.size()*sizeof(float));
++                while (n_rot_pairs < n_half && f[n_rot_pairs] == 1.0f) {
++                    n_rot_pairs++;
++                }
++                for (int64_t j = n_rot_pairs; j < n_half; ++j) {
++                    if (!(f[j] >= 1e20f)) {
++                        why = "rope_freqs is not [1]*P + [>=1e20]*rest";
++                        break;
++                    }
++                }
++                if (!why && (n_rot_pairs == 0 || n_rot_pairs == n_half)) {
++                    why = "rope is not partial";
++                }
++            }
++        }
++
++        if (why) {
++            LLAMA_LOG_WARN("%s: QLOTH_KEQV requested but not applicable (%s), using the standard KV cache\n", __func__, why);
++        } else {
++            hparams.n_keqv_rot_pairs = n_rot_pairs;
++            LLAMA_LOG_INFO("%s: qloth k_eq_v: global K cache row = [V %u | K_rope %u] = %u (was K %u + V %u)\n", __func__,
++                    hparams.n_embd_head_v(il_glob), 2*n_rot_pairs, hparams.n_embd_head_k_cache(il_glob),
++                    hparams.n_embd_head_k(il_glob), hparams.n_embd_head_v(il_glob));
++        }
++    }
++}
++
++static ggml_tensor * gemma4_keqv_rope_dims(ggml_context * ctx, ggml_tensor * x, int64_t n_rot_pairs) {
++    // NEOX pairs (i, i + n/2), i < P: gather the 2P rotated dims
++    const int64_t n_half = x->ne[0]/2;
++    ggml_tensor * lo = ggml_view_3d(ctx, x, n_rot_pairs, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
++    ggml_tensor * hi = ggml_view_3d(ctx, x, n_rot_pairs, x->ne[1], x->ne[2], x->nb[1], x->nb[2], n_half*ggml_element_size(x));
++    return ggml_concat(ctx, lo, hi, 0);
++}
++
++ggml_tensor * llama_model_gemma4::keqv_q(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k_norm, ggml_tensor * rope_freqs, int64_t n_rot_pairs) {
++    // m = k_norm_w on the unrotated dims (rope_freqs = 1e30), 0 on the rotated dims (rope_freqs = 1)
++    ggml_tensor * mask = ggml_step(ctx, ggml_scale_bias(ctx, rope_freqs, 1.0f, -1.0f));
++    mask = ggml_concat(ctx, mask, mask, 0);
++    ggml_tensor * m = ggml_mul(ctx, k_norm, mask);
++    return ggml_concat(ctx, ggml_mul(ctx, q, m), gemma4_keqv_rope_dims(ctx, q, n_rot_pairs), 0);
++}
++
++ggml_tensor * llama_model_gemma4::keqv_k(ggml_context * ctx, ggml_tensor * k, ggml_tensor * v, int64_t n_rot_pairs) {
++    return ggml_concat(ctx, v, gemma4_keqv_rope_dims(ctx, k, n_rot_pairs), 0);
+ }
+ 
+ std::unique_ptr<llm_graph_context> llama_model_gemma4::build_arch_graph(const llm_graph_params & params) const {
+@@ -339,10 +424,25 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+ 
+             cb(Kcur, "Kcur_pos", il);
+ 
++            if (hparams.is_keqv(il)) {
++                // qloth k_eq_v: cache [V | K_rope], V is read back as a prefix view of the K cache
++                Qcur = keqv_q(ctx0, Qcur, model.layers[il].attn_k_norm, model.layers[il].rope_freqs, hparams.n_keqv_rot_pairs);
++                Kcur = keqv_k(ctx0, Kcur, Vcur, hparams.n_keqv_rot_pairs);
++                Vcur = nullptr;
++                cb(Qcur, "Qcur_keqv", il);
++                cb(Kcur, "Kcur_keqv", il);
++            }
++
+             cur = build_attn(inp_attn, model.layers[il].wo,
+                     nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
+                     hparams.f_attention_scale, il);
+         } else {
++            if (hparams.is_keqv(il)) {
++                const int32_t il_kv = hparams.kv_source(il);
++                Qcur = keqv_q(ctx0, Qcur, model.layers[il_kv].attn_k_norm, model.layers[il].rope_freqs, hparams.n_keqv_rot_pairs);
++                cb(Qcur, "Qcur_keqv", il);
++            }
++
+             // reuse KV cache of earlier layers
+             cur = build_attn(inp_attn,
+                     model.layers[il].wo, nullptr,
+diff --git a/src/models/models.h b/src/models/models.h
+index a9e2ed1..caea182 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -992,6 +992,10 @@ struct llama_model_gemma4 : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+ 
++    // qloth k_eq_v (QLOTH_KEQV=1): rows of the compressed global KV cache, see load_arch_tensors
++    static ggml_tensor * keqv_q(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k_norm, ggml_tensor * rope_freqs, int64_t n_rot_pairs);
++    static ggml_tensor * keqv_k(ggml_context * ctx, ggml_tensor * k, ggml_tensor * v, int64_t n_rot_pairs);
++
+     struct graph : public llm_graph_context {
+         const int64_t n_embd_per_layer;
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6b830bc..569aea9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16411,6 +16411,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
+ 
++    // qloth k_eq_v (Gemma 4 global layers): K row = [V 512 | K_rope 128], V is a prefix view of K, 2 KV heads, GQA 8
++    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int kv : {512, 4096}) {
++            for (int nb : {1, 2, 3, 8, 32, 75}) {
++                test_cases.emplace_back(new test_flash_attn_ext(640, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));
++            }
++        }
++    }
++
+     // Sparse mask hint: supported decode/prefill layouts and dense fallbacks.
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  768));

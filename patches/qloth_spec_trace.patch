@@ -1,0 +1,55 @@
+--- a/examples/speculative-simple/speculative-simple.cpp	2026-12-01 18:30:51.895334284 +0900
++++ b/examples/speculative-simple/speculative-simple.cpp	2026-12-01 18:31:13.712516088 +0900
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <clocale>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <cinttypes>
+ #include <string>
+@@ -99,6 +100,10 @@
+     int n_drafted = 0;
+     int n_accept  = 0;
+ 
++    // qloth: QLOTH_SPEC_TRACE=1 prints one [QSTEP] line per verify step and the generated ids at the end
++    const bool qtrace = getenv("QLOTH_SPEC_TRACE") != nullptr;
++    std::vector<llama_token> qgen;
++
+     // used to determine end of generation
+     bool has_eos = false;
+ 
+@@ -295,6 +300,10 @@
+ 
+         common_speculative_accept(spec, seq_id, ids.size() - 1);
+ 
++        if (qtrace) {
++            fprintf(stderr, "[QSTEP] %zu %zu\n", n_draft, ids.size() - 1);
++        }
++
+         // full acceptance: consume the draft and commit accepted tokens
+         n_past    += ids.size() - 1;
+         n_drafted += n_draft; // note: we ignore the discarded small drafts
+@@ -310,6 +319,7 @@
+             prompt_tgt.push_back(id_last);
+ 
+             id_last = ids[i];
++            qgen.push_back(id_last);
+ 
+             if (llama_vocab_is_eog(vocab, id_last)) {
+                 has_eos = true;
+@@ -351,6 +361,14 @@
+ 
+     LOG("\n\n");
+ 
++    if (qtrace) {
++        fprintf(stderr, "[QTOKS]");
++        for (auto t : qgen) {
++            fprintf(stderr, " %d", t);
++        }
++        fprintf(stderr, "\n[QTIME] %.6f %d\n", (t_dec_end - t_dec_start) / 1e6, n_predict);
++    }
++
+     LOG_INF("encoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n", n_input,   (t_enc_end - t_enc_start) / 1e6f, inp.size() / ((t_enc_end - t_enc_start) / 1e6f));
+     LOG_INF("decoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n", n_predict, (t_dec_end - t_dec_start) / 1e6f, n_predict  / ((t_dec_end - t_dec_start) / 1e6f));
+ 

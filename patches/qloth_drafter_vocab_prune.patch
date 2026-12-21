@@ -1,0 +1,71 @@
+--- a/src/llama-arch.cpp	2026-12-01 18:30:51.890974210 +0900
++++ b/src/llama-arch.cpp	2026-12-01 18:31:13.712260812 +0900
+@@ -1432,7 +1432,7 @@
+     {LLM_TENSOR_FFN_RESID_ALPHA,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_RESID_BETA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_MASKED_EMBD_CENTROIDS,      {LLM_TENSOR_LAYER_INPUT,     GGML_OP_NONE}},
+-    {LLM_TENSOR_MASKED_EMBD_ORDERING,       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_NONE}},
++    {LLM_TENSOR_MASKED_EMBD_ORDERING,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}}, // qloth: pruned-drafter row -> token id
+     // eagle3
+     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
+--- a/src/models/gemma4-assistant.cpp	2026-12-01 18:30:51.886639490 +0900
++++ b/src/models/gemma4-assistant.cpp	2026-12-01 18:31:13.712403990 +0900
+@@ -31,13 +31,30 @@
+         throw std::runtime_error("Gemma 4 assistant requires embedding_length_out to carry the target hidden size");
+     }
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+-    output   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
++    // qloth vocab pruning: the drafter's tied embedding is output-only (inputs use the target's tok_embd),
++    // so a GGUF may keep only n_vocab_draft rows; masked_embd_ordering[i] is the token id of row i
++    int64_t n_vocab_draft = n_vocab;
++    {
++        const ggml_tensor * emb_meta = ml->get_tensor_meta(tn(LLM_TENSOR_TOKEN_EMBD, "weight").str().c_str());
++        const ggml_tensor * ord_meta = ml->get_tensor_meta(tn(LLM_TENSOR_MASKED_EMBD_ORDERING).str().c_str());
++        if (emb_meta && ord_meta && emb_meta->ne[1] < n_vocab && ord_meta->ne[0] == emb_meta->ne[1]) {
++            n_vocab_draft = emb_meta->ne[1];
++        }
++    }
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab_draft }, 0);
++    output   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab_draft }, TENSOR_DUPLICATED);
+ 
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+ 
+     create_tensor(tn(LLM_TENSOR_MASKED_EMBD_CENTROIDS, "weight"), {}, TENSOR_NOT_REQUIRED);
+-    create_tensor(tn(LLM_TENSOR_MASKED_EMBD_ORDERING),  {}, TENSOR_NOT_REQUIRED);
++    if (n_vocab_draft < n_vocab) {
++        d2t = create_tensor(tn(LLM_TENSOR_MASKED_EMBD_ORDERING), { n_vocab_draft }, 0);
++        LLAMA_LOG_INFO("%s: pruned drafter lm_head: %lld / %lld rows (masked_embd_ordering)\n", __func__,
++                (long long) n_vocab_draft, (long long) n_vocab);
++    } else {
++        create_tensor(tn(LLM_TENSOR_MASKED_EMBD_ORDERING), {}, TENSOR_NOT_REQUIRED | TENSOR_SKIP);
++    }
+ 
+     const int64_t n_embd_backbone = hparams.n_embd_inp();
+     nextn_proj_post = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_POST, "weight"), { n_embd, n_embd_backbone }, 0);
+@@ -186,6 +203,23 @@
+     cb(cur, "result_norm", -1);
+ 
+     ggml_tensor * logits = build_lora_mm(model.output, cur);
++
++    // pruned drafter: scatter the n_vocab_draft logits into a -inf full-vocab row (token-id unmapping in-graph,
++    // so the speculative driver and samplers see ordinary target-vocab ids)
++    if (model.d2t) {
++        const int64_t n_vocab_draft = logits->ne[0];
++        const int64_t n_outputs     = logits->ne[1];
++        const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
++
++        GGML_ASSERT(model.d2t->type == GGML_TYPE_I64 || model.d2t->type == GGML_TYPE_I32);
++        GGML_ASSERT(model.d2t->ne[0] == n_vocab_draft);
++
++        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
++        logits = ggml_set_rows(ctx0, full,
++                ggml_reshape_3d(ctx0, logits,     1,             n_vocab_draft, n_outputs),
++                ggml_reshape_3d(ctx0, model.d2t,  n_vocab_draft, 1,             1));
++        logits = ggml_reshape_2d(ctx0, logits, n_vocab, n_outputs);
++    }
+     cb(logits, "result_output", -1);
+     res->t_logits = logits;
+ 

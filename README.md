@@ -1,0 +1,137 @@
+# Qloth.cpp
+
+**High-throughput, Elastic-VRAM inference engine for Gemma 4 MoE (`26B-A4B` / `Qloth-1 Aleph`) on consumer GPUs — built by [TwinFox Productions](https://huggingface.co/twinfox-productions).**
+
+Qloth.cpp is a clean, surgical patch stack on top of [`llama.cpp b12845`](https://github.com/ggml-org/llama.cpp/releases/tag/b12845) paired with an offline MTP drafter vocabulary pruner, automated CUDA build pipeline, and experimental standalone v2 kernels (`engine_v2`). It runs **unmodified GGUF models** up to **512k–1M context** with **8x parallel slots** and **live game-safe VRAM coexistence** on a single **12 GB consumer GPU (RTX 3060 `sm_86`)**.
+
+> **Recommended Model:** [`twinfox-productions/Qloth-1-Aleph`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph) | **GGUF + Pruned MTP Drafter:** [`twinfox-productions/Qloth-1-Aleph-GGUF`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph-GGUF)
+
+---
+
+## Key Capabilities
+
+- **On-the-Fly `Q4_0` / `Q8_0` FlashAttention MMA for Gemma 4 `k_eq_v` (`DKQ=640, DV=512`)**
+  Exploits Gemma 4's global-layer `k_eq_v=True` + `partial_rotary_factor=0.25` to fold `K` and `V` into a single 640-dim KV buffer (`[V(512) | K_R(128)]`, `-37.5%` global KV), and adds native `Q4_0` / `Q8_0` dequant-in-register MMA FlashAttention kernels (`test-backend-ops 36/36 PASS` on `sm_86`).
+- **CUDA VMM Elastic KV × MoE Unified Pool + Real-Time VRAM Governor**
+  Replaces static KV/MoE allocation with CUDA Virtual Memory Management (`cuMemCreate` / `cuMemMap`) so KV cache and routed MoE expert hot-cache share one dynamic VRAM budget (`0–512k` or `0–1M` context without switching models). When another GPU workload (e.g., a game) allocates VRAM, the governor automatically shrinks the MoE hot-cache live and expands it back once VRAM frees up.
+- **Pruned MTP Drafter + N-gram Speculative Cascade**
+  Prunes the 262k Gemma 4 MTP `lm_head` down to `48k` / `64k` offline (`tools/prune_mtp_drafter.py`) for an `-81.5%` draft-head speedup with exact greedy parity, chained with `ngram-mod` speculative decoding (`--spec-type ngram-mod,draft-mtp`).
+- **8x Parallel Slot Serving & OpenAI Agentic Harness**
+  Unified KV pool (`-kvu`), prompt-cache checkpoints (`--ctx-checkpoints`), batched speculative decode budget (`QLOTH_SPEC_BATCH_BUDGET`), and hardened OpenAI tool-calling / streaming / `reasoning_content` / `reasoning_budget_tokens` compatibility (`17/17` harness checks PASS).
+
+---
+
+## Patch Stack (`patches/`, applied in order on `llama.cpp b12845`)
+
+| # | Patch | Summary |
+|---|---|---|
+| 1 | `qloth_drafter_vocab_prune.patch` | Loads vocabulary-pruned MTP drafters (`masked_embd_ordering` + EAGLE3 `d2t` remapping) |
+| 2 | `qloth_spec_trace.patch` | Optional speculative decoding acceptance telemetry |
+| 3 | `qloth_keqv_kv_compress.patch` | `QLOTH_KEQV=1`: 640-dim shared `K/V` compression for Gemma 4 global attention layers |
+| 4 | `qloth_adaptive_nmax.patch` | Opt-in adaptive draft length (`--spec-draft-adaptive`, default OFF) |
+| 5 | `qloth_openai_harness.patch` | OpenAI-compatible tool-call, streaming, and reasoning/thinking parser hardening |
+| 6 | `qloth_longctx_vram.patch` | Long-context KV quantization (`QLOTH_SWA_KV_TYPE`) and VRAM-aware MoE hot-cache (`--moe-cache-mib`) |
+| 7 | `qloth_speed_opt.patch` | Decode-path latency reductions, MTP budget alignment, and host-overhead cuts |
+| 8 | `qloth_parallel_opt.patch` | High-concurrency slot scheduling, prefix-cache reuse, and `QLOTH_SPEC_BATCH_BUDGET` |
+| 9 | `qloth_vram_breakthrough.patch` | On-the-fly `Q4_0`/`Q8_0` `DKQ=640` FlashAttention MMA, CUDA VMM Elastic KV × MoE Pool, Real-Time VRAM Governor, and Router-First MoE dispatch |
+
+---
+
+## Verified Benchmarks (RTX 3060 12 GB `sm_86`, Qloth-1 Aleph 25.2B-A4B IQ2)
+
+| Scenario | Context / Slots | Measured Performance | Verification |
+|---|---|---|---|
+| **Unified Auto-Scale (`0–512k`)** | `524,288` ctx, `-np 8`, `q4_0` KV + `vp48k` MTP | **117–240+ tok/s** (up to **488 tok/s** on high-accept code/math) | OpenAI Harness **17/17 PASS**, 35k & 67k needle retrieval **PASS** |
+| **Ultra-Long Auto-Scale (`0–1M`)** | `1,048,576` ctx (YaRN 4x), `-np 8`, `q4_0` KV + MTP | Runs on a single 12 GB GPU via CUDA VMM Elastic Pool | Live E2E verified |
+| **Live Game Coexistence** | `524,288` ctx + external `1.5 GiB` GPU allocation | Automatic live MoE hot-cache shrink & post-exit expansion | Live VRAM Governor stress test **PASS** |
+| **CUDA Kernel Parity** | `test-backend-ops -o FLASH_ATTN_EXT -b CUDA0 -p "hsk=640"` | `F16` + `Q8_0` + `Q4_0` MMA kernels | **36/36 PASS** |
+
+Architecture and design notes (Gemma 4 `k_eq_v` KV compression & engine stack) are in [`docs/`](docs/). CPU micro-benchmarks for the experimental standalone `engine_v2` are documented in [`engine_v2/CPU_BENCHMARKS.md`](engine_v2/CPU_BENCHMARKS.md).
+
+---
+
+## Quick Start
+
+### 1. Build (No System CUDA Toolkit Required)
+
+`scripts/build.sh` bootstraps a temporary `micromamba` toolchain (`nvcc 12.8` + `gcc 13`), clones `llama.cpp b12845`, applies all 9 patches, builds CUDA targets, bundles runtime libraries with `$ORIGIN` RPATH, and runs `test-backend-ops`.
+
+```bash
+# RTX 3060 / 30xx (sm_86) -> ./bin/qloth-engine-b12845
+CUDA_ARCH=86 bash scripts/build.sh
+
+# RTX 40xx / L4 (sm_89)
+CUDA_ARCH=89 bash scripts/build.sh
+```
+
+### 2. Launch the Auto-Scale OpenAI-Compatible Server
+
+```bash
+# Default: Elastic VMM Auto-Scale (0–512k context, 8 parallel slots, game-safe VRAM governor)
+bash scripts/serve.sh \
+  --model /path/to/Qloth-1-Aleph.gguf \
+  --draft /path/to/mtp-gemma-4-26B-A4B-it-Q8_0-vp48k.gguf
+
+# 1M context mode (YaRN 4x auto-enabled)
+bash scripts/serve.sh \
+  --model /path/to/Qloth-1-Aleph.gguf \
+  --draft /path/to/mtp-gemma-4-26B-A4B-it-Q8_0-vp48k.gguf \
+  --ctx 1048576
+
+# Extra-gentle game-coexistence mode (1.5 GiB VRAM margin, low CPU priority)
+bash scripts/serve.sh \
+  --model /path/to/Qloth-1-Aleph.gguf \
+  --draft /path/to/mtp-gemma-4-26B-A4B-it-Q8_0-vp48k.gguf \
+  --game
+```
+
+### 3. Prune an Official Gemma 4 MTP Drafter (Optional)
+
+Pre-pruned `mtp-gemma-4-26B-A4B-it-Q8_0-vp48k.gguf` (220 MB) is provided alongside [`twinfox-productions/Qloth-1-Aleph-GGUF`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph-GGUF). To prune your own:
+
+```bash
+python3 tools/prune_mtp_drafter.py --help
+```
+
+---
+
+## Key Environment Variables
+
+| Variable | Default (Elastic) | Purpose |
+|---|---:|---|
+| `QLOTH_KEQV` | `1` | Enable Gemma 4 640-dim `k_eq_v` global KV compression |
+| `QLOTH_ELASTIC_KV` | `1` | Enable CUDA VMM on-demand elastic KV allocation |
+| `QLOTH_ELASTIC_MOE` | `1` | Enable CUDA VMM dynamic MoE expert hot-cache (`--moe-cache-mib -1`) |
+| `QLOTH_VRAM_GOVERNOR` | `1` | Monitor live GPU free VRAM and auto-shrink/expand MoE hot-cache |
+| `QLOTH_SWA_KV_TYPE` | `q4_0` | Sliding-window attention KV cache precision (`q4_0` / `q8_0` / `f16`) |
+| `QLOTH_MOE_CACHE_MARGIN_MIB` | `1024` | Free VRAM headroom reserved for desktop / games (`1536` with `--game`) |
+| `QLOTH_MOE_MAX_BATCH` | `128` | Max batch size routed through GPU hot-cache before streaming |
+| `QLOTH_SPEC_BATCH_BUDGET` | `128` | Token budget for parallel speculative verification |
+
+---
+
+## Repository Layout
+
+```text
+Qloth.cpp/
+├── patches/                 # 9 surgical patches against llama.cpp b12845
+├── scripts/
+│   ├── build.sh             # Self-contained CUDA build + kernel verification
+│   ├── serve.sh             # Auto-Scale Elastic VMM / static server launcher
+│   └── validate_serve.py    # End-to-end latency & peak VRAM validator
+├── tools/
+│   ├── prune_mtp_drafter.py # Offline MTP drafter vocabulary pruner (262k -> 48k/64k)
+│   ├── keqv_logit_parity.cpp
+│   ├── verify_keqv_kv_compress.py
+│   └── replay_adaptive_nmax.py
+├── docs/                    # Architecture & design notes (`keqv_kv_compress_design.md`, `qloth_engine_stack.md`)
+├── engine_v2/               # Experimental standalone Gemma 4 inference kernels
+└── experimental/nvme_pod/   # Experimental NVMe N-gram PoC
+```
+
+---
+
+## License & Acknowledgments
+
+- **License:** [MIT](LICENSE)
+- Built upon [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) and designed for [`google/gemma-4-26B-A4B-it`](https://huggingface.co/google/gemma-4-26B-A4B-it) and [`twinfox-productions/Qloth-1-Aleph`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph).

@@ -1,0 +1,20 @@
+--- a/tests/test-backend-ops.cpp	2026-12-01 18:44:50.881516868 +0900
++++ b/tests/test-backend-ops.cpp	2026-12-01 18:44:50.905097983 +0900
+@@ -17547,6 +17547,17 @@
+         }
+     }
+ 
++    // qloth: gemma-4-26B-A4B decode MoE (128 experts, top-8, n_embd 2816, n_ff_exp 704)
++    for (int bs : {1, 4}) {
++        for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 704, bs, 2816));             // gate or up
++            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 704, bs, 2816, 2));   // gate+up fused
++        }
++        for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2816, bs, 704));             // down (k=704: 32-blocks only)
++        }
++    }
++
+     // prompt-sized MoE: gate/up (broadcast src1) and down, many experts with few tokens each
+     for (int bs : {512, 2048}) {
+         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {

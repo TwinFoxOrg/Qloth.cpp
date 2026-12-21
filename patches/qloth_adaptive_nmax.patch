@@ -1,0 +1,189 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 44f5a6d..7ec74ec 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4308,6 +4308,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.p_min = std::stof(value);
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive"},
++        "adapt the draft length (1..--spec-draft-n-max) per sequence to the recent per-position acceptance (default: disabled)",
++        [](common_params & params) {
++            params.speculative.draft.adaptive = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-cost"}, "C",
++        string_format("--spec-draft-adaptive: cost of one drafted token relative to one target verify step (default: %.2f)",
++                      (double) params.speculative.draft.adaptive_cost),
++        [](common_params & params, const std::string & value) {
++            params.speculative.draft.adaptive_cost = std::stof(value);
++            if (params.speculative.draft.adaptive_cost < 0.0f) {
++                throw std::invalid_argument("invalid value");
++            }
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_COST"));
+     add_opt(common_arg(
+         {"--spec-draft-backend-sampling"},
+         {"--no-spec-draft-backend-sampling"},
+diff --git a/common/common.h b/common/common.h
+index 32bdfb8..1a81ec5 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -353,6 +353,9 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    bool  adaptive      = false; // qloth: adapt the draft length (<= n_max) per sequence to the recent acceptance
++    float adaptive_cost = 0.25f; // qloth: cost of one drafted token relative to one target verify step
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index dcb76df..ede678e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2622,7 +2622,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -3144,6 +3144,43 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++// qloth adaptive draft length (--spec-draft-adaptive): the per-position acceptance a of a sequence is the geometric MLE
++// of a decayed count of accepted / rejected draft positions, and the draft length n <= n_max maximizes
++// E[tokens per step] / step cost = (1 - a^(n+1)) / (1 - a) / (1 + cost*n). the output is unchanged, only the speed
++struct common_speculative_adapt {
++    static constexpr double decay = 0.9;  // per verify step
++    static constexpr double a0    = 0.7;  // prior acceptance ...
++    static constexpr double w0    = 2.0;  // ... worth this many draft positions
++
++    double  n_acc = 0.0;
++    double  n_rej = 0.0;
++    int32_t n_drafted   = 0;  // size of the last draft, 0 if none is pending
++    int32_t n_max_saved = -1; // the caller's dp.n_max, restored after the draft
++    bool    active      = false;
++
++    int32_t n_draft(int32_t n_max, double cost) const {
++        const double a = std::min(0.999, (n_acc + a0*w0) / (n_acc + n_rej + w0));
++        int32_t best   = 1;
++        double  best_v = -1.0;
++        double  a_pow  = a;
++        for (int32_t n = 1; n <= n_max; ++n) {
++            a_pow *= a; // a^(n+1)
++            const double v = (1.0 - a_pow) / ((1.0 - a) * (1.0 + cost*n));
++            if (v > best_v + 1e-12) {
++                best   = n;
++                best_v = v;
++            }
++        }
++        return best;
++    }
++
++    void accept(int32_t n_accepted) {
++        n_acc = decay*n_acc + n_accepted;
++        n_rej = decay*n_rej + (n_accepted < n_drafted ? 1.0 : 0.0);
++        n_drafted = 0;
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -3154,6 +3191,11 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    // qloth --spec-draft-adaptive, empty if disabled
++    std::vector<common_speculative_adapt> adapt;
++    double  adapt_cost  = 0.0;
++    int32_t adapt_n_max = 0;
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -3830,10 +3872,20 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         /* .impls       = */ std::move(impls),
+         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+         /* .synth_probs = */ {},
++        /* .adapt       = */ {},
++        /* .adapt_cost  = */ 0.0,
++        /* .adapt_n_max = */ 0,
+     });
+ 
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+     const int32_t n_max_effective  = common_speculative_n_max(result.get());
++
++    if (params.draft.adaptive && n_max_effective > 1) {
++        result->adapt.resize(n_seq);
++        result->adapt_cost  = params.draft.adaptive_cost;
++        result->adapt_n_max = n_max_effective;
++        SPC_INF("adaptive draft length: 1..%d, draft cost = %.3f\n", n_max_effective, (double) params.draft.adaptive_cost);
++    }
+     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
+ 
+     std::vector<std::string> rates_str;
+@@ -3887,6 +3939,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         impl->begin(seq_id, prompt);
+         impl->n_call_begin++;
+     }
++
++    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->adapt.size()) {
++        spec->adapt[seq_id] = {};
++    }
+ }
+ 
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+@@ -3956,6 +4012,19 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
++    // qloth --spec-draft-adaptive: tighten the per-call draft limit, restored below
++    for (size_t seq_id = 0; seq_id < spec->adapt.size(); ++seq_id) {
++        auto & ad = spec->adapt[seq_id];
++        auto & dp = dparams[seq_id];
++
++        ad.active = dp.drafting;
++        if (ad.active) {
++            const int32_t n = ad.n_draft(spec->adapt_n_max, spec->adapt_cost);
++            ad.n_max_saved = dp.n_max;
++            dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, n) : n;
++        }
++    }
++
+     for (auto & impl : spec->impls) {
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+@@ -4021,9 +4090,24 @@ void common_speculative_draft(common_speculative * spec) {
+             dp.drafting = false;
+         }
+     }
++
++    for (size_t seq_id = 0; seq_id < spec->adapt.size(); ++seq_id) {
++        auto & ad = spec->adapt[seq_id];
++        auto & dp = dparams[seq_id];
++
++        if (ad.active) {
++            ad.n_drafted = dp.result ? (int32_t) dp.result->size() : 0;
++            dp.n_max     = ad.n_max_saved;
++            ad.active    = false;
++        }
++    }
+ }
+ 
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
++    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->adapt.size() && spec->adapt[seq_id].n_drafted > 0) {
++        spec->adapt[seq_id].accept(n_accepted);
++    }
++
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+     if (impl == nullptr) {
