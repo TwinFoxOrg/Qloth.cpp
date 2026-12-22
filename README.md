@@ -28,12 +28,12 @@ The features fall into two groups. The `k_eq_v` KV compression, pruned MTP draft
 | Backend | `BACKEND=` | `k_eq_v` attention kernel | Verified so far |
 |---|---|---|---|
 | NVIDIA (Turing+) | `cuda` | MMA, `F16`/`Q8_0`/`Q4_0` | Kernel tests 36/36 and the default elastic server on an RTX 3060 |
-| Any GPU via Vulkan | `vulkan` | generic FA shader, `F16`/`Q8_0`/`Q4_0` | Kernel tests 36/36 and the 26B model with MTP on an RTX 3060 (~45–50 tok/s on a short greedy prompt, static 32k). Other vendors not run |
+| Any GPU via Vulkan | `vulkan` | generic FA shader, `F16`/`Q8_0`/`Q4_0` | Kernel tests 36/36 and the 26B model with MTP on an RTX 3060 (~45–50 tok/s on a short greedy prompt, static 32k). Kernel tests also 36/36 on Mesa llvmpipe in CI. AMD and Intel GPUs not run |
 | CPU | `cpu` | generic | Kernel tests 36/36 and the 26B model with MTP (~20 tok/s on a Ryzen 5 5600G, same prompt) |
 | AMD | `rocm` | tile, `F16` | **Attention sources compile only** (gfx1030 / 1100 / 1201 / 90a; no full build). The same tile kernel passes 36/36 when forced on an RTX 3060; not run on AMD hardware |
 | Intel | `sycl` | tile, `F16` | **Compiles only.** Not run on Intel GPUs. On the SYCL OpenCL *CPU* device the kernel tests fail, for this kernel (0/12) and equally for the unmodified upstream tile kernels, so that device says nothing about correctness |
-| Apple Silicon | `metal` | Metal FA kernels, all KV types | **Not compiled or run yet** (no Mac available) |
-| Apple Silicon | `mlx` | `mx.fast` attention | Logits match stock `mlx-lm` on the MLX CPU backend. Apple GPU not run yet |
+| Apple Silicon | `metal` | Metal FA kernels, all KV types | Kernel tests 36/36 in CI on a virtualized Apple GPU. No full model and no speed measured on a Mac; the M5 tensor kernels are not run |
+| Apple Silicon | `mlx` | `mx.fast` attention | CI on a virtualized Apple GPU: logits match stock `mlx-lm`, and the `float16`/`bfloat16` error is the same as stock. No full model and no speed measured on a Mac |
 
 `scripts/build.sh` ends by checking the kernels of the device it finds against the CPU reference and fails on a mismatch, so a build on untested hardware tells you whether that kernel is correct there.
 

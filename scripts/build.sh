@@ -32,7 +32,8 @@ fi
 if [[ "$BACKEND" == mlx ]]; then
   python3 -m venv "$DEST"
   "$DEST/bin/pip" install -q "$ROOT/mlx[test]"
-  "$DEST/bin/python" -m pytest -q "$ROOT/mlx/tests"
+  "$DEST/bin/python" -c 'import mlx.core as mx; d = mx.default_device(); print("device:", d, mx.device_info(d)["device_name"])'
+  "$DEST/bin/python" -m pytest -q -rP "$ROOT/mlx/tests"
   echo "Qloth MLX runtime installed to $DEST"
   exit 0
 fi
@@ -101,5 +102,5 @@ case "$BACKEND" in
   cpu)  TEST+=(-b CPU) ;;    # skipped by default
 esac
 "${TEST[@]}" > "$WORK/test.log" 2>&1 || { tail -n 40 "$WORK/test.log" >&2; exit 1; }
-grep "tests passed" "$WORK/test.log" || echo "WARNING: no $BACKEND device found, the kernels were not tested" >&2
+grep "tests passed" "$WORK/test.log" | grep -v " 0/0 " || echo "WARNING: no $BACKEND device that runs these kernels, they were not tested" >&2
 echo "Qloth.cpp ($BACKEND) installed to $DEST"

@@ -83,6 +83,26 @@ def test_logits_match_stock_and_cache_is_smaller(models):
     assert global_bytes(cache) == 0.625 * global_bytes(ref_cache)
 
 
+@pytest.mark.skipif(mx.default_device() == mx.cpu, reason="the MLX CPU backend has no half-precision gather_mm")
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_half_precision_error_is_not_larger_than_stock(models, dtype):
+    ids = tokens(1232)
+    chunks = [1100, 100] + [1] * 32
+    ref, _ = run(models[0], ids, chunks)
+
+    def error(convert):
+        model = make_model()
+        model.set_dtype(dtype)
+        if convert:
+            enable_keqv(model)
+        out, _ = run(model, ids, chunks)
+        return mx.sqrt(mx.mean((out.astype(mx.float32) - ref) ** 2)).item()
+
+    stock, keqv = error(False), error(True)
+    print(f"{dtype}: rms logit error stock {stock:.5f} keqv {keqv:.5f}")
+    assert 0 < keqv < 1.5 * stock
+
+
 def test_k_rope_is_really_used(models):
     """Without the rotated dims the logits must change, otherwise the test above proves nothing."""
     _, keqv = models

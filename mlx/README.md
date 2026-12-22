@@ -33,4 +33,4 @@ enable_keqv(model)  # raises ValueError if the model is not eligible
 
 `pytest mlx/tests` runs the real `mlx-lm` Gemma 4 model with random weights and the 26B-A4B attention geometry. It also runs on Linux with `pip install "mlx[cpu]"`.
 
-Verified on the MLX CPU backend only. Speed on Apple GPUs has not been measured.
+Verified with random weights on the MLX CPU backend and on the virtualized Apple GPU of the GitHub macOS runner (`float32`, `float16`, `bfloat16`). A full model and the speed on a real Mac have not been tested.
