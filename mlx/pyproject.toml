@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qloth-mlx"
+version = "0.1.0"
+description = "Gemma 4 k_eq_v compressed KV cache for mlx-lm (part of Qloth.cpp)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+# keqv.py replaces mlx-lm's gemma4_text.Attention, so the version is pinned
+dependencies = ["mlx-lm==0.32.2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "mlx[cpu]; platform_system == 'Linux'"]
+
+[project.scripts]
+qloth-mlx-serve = "qloth_mlx.server:main"
+
+[tool.setuptools]
+packages = ["qloth_mlx"]
