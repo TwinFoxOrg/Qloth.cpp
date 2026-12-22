@@ -1,0 +1,37 @@
+name: backends
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    paths: [patches/**, scripts/build.sh, mlx/**, .github/workflows/backends.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # scripts/build.sh ends with the kernel test and fails on a mismatch
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: metal,  os: macos-latest }
+          - { backend: mlx,    os: macos-latest }
+          - { backend: cpu,    os: ubuntu-24.04 }
+          - { backend: vulkan, os: ubuntu-24.04, apt: libvulkan-dev glslc spirv-headers mesa-vulkan-drivers }  # llvmpipe
+    name: ${{ matrix.backend }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - run: bash scripts/build.sh
+        env:
+          BACKEND: ${{ matrix.backend }}

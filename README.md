@@ -2,7 +2,7 @@
 
 **High-throughput, Elastic-VRAM inference engine for Gemma 4 MoE (`26B-A4B` / `Qloth-1 Aleph`) on consumer GPUs — built by [TwinFox Productions](https://huggingface.co/twinfox-productions).**
 
-Qloth.cpp is a clean, surgical patch stack on top of [`llama.cpp b12845`](https://github.com/ggml-org/llama.cpp/releases/tag/b12845) paired with an offline MTP drafter vocabulary pruner, automated CUDA build pipeline, and experimental standalone v2 kernels (`engine_v2`). It runs **unmodified GGUF models** up to **512k–1M context** with **8x parallel slots** and **live game-safe VRAM coexistence** on a single **12 GB consumer GPU (RTX 3060 `sm_86`)**.
+Qloth.cpp is a clean, surgical patch stack on top of [`llama.cpp b12845`](https://github.com/ggml-org/llama.cpp/releases/tag/b12845) paired with an offline MTP drafter vocabulary pruner, one build script for several hardware backends, an [MLX runtime](mlx/) with the same KV compression, and experimental standalone v2 kernels (`engine_v2`). It runs **unmodified GGUF models** up to **512k–1M context** with **8x parallel slots** and **live game-safe VRAM coexistence** on a single **12 GB consumer GPU (RTX 3060 `sm_86`)**.
 
 > **Recommended Model:** [`twinfox-productions/Qloth-1-Aleph`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph) | **GGUF + Pruned MTP Drafter:** [`twinfox-productions/Qloth-1-Aleph-GGUF`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph-GGUF)
 
@@ -21,6 +21,24 @@ Qloth.cpp is a clean, surgical patch stack on top of [`llama.cpp b12845`](https:
 
 ---
 
+## Hardware Support
+
+The features fall into two groups. The `k_eq_v` KV compression, pruned MTP drafter, speculative cascade and server work run on every llama.cpp backend (the MLX runtime has the KV compression only). **Elastic VMM KV/MoE and the VRAM governor are built on CUDA virtual memory and stay CUDA-only**; other backends use a static KV cache.
+
+| Backend | `BACKEND=` | `k_eq_v` attention kernel | Verified so far |
+|---|---|---|---|
+| NVIDIA (Turing+) | `cuda` | MMA, `F16`/`Q8_0`/`Q4_0` | Kernel tests 36/36 and the default elastic server on an RTX 3060 |
+| Any GPU via Vulkan | `vulkan` | generic FA shader, `F16`/`Q8_0`/`Q4_0` | Kernel tests 36/36 and the 26B model with MTP on an RTX 3060 (~45–50 tok/s on a short greedy prompt, static 32k). Other vendors not run |
+| CPU | `cpu` | generic | Kernel tests 36/36 and the 26B model with MTP (~20 tok/s on a Ryzen 5 5600G, same prompt) |
+| AMD | `rocm` | tile, `F16` | **Attention sources compile only** (gfx1030 / 1100 / 1201 / 90a; no full build). The same tile kernel passes 36/36 when forced on an RTX 3060; not run on AMD hardware |
+| Intel | `sycl` | tile, `F16` | **Compiles only.** Not run on Intel GPUs. On the SYCL OpenCL *CPU* device the kernel tests fail, for this kernel (0/12) and equally for the unmodified upstream tile kernels, so that device says nothing about correctness |
+| Apple Silicon | `metal` | Metal FA kernels, all KV types | **Not compiled or run yet** (no Mac available) |
+| Apple Silicon | `mlx` | `mx.fast` attention | Logits match stock `mlx-lm` on the MLX CPU backend. Apple GPU not run yet |
+
+`scripts/build.sh` ends by checking the kernels of the device it finds against the CPU reference and fails on a mismatch, so a build on untested hardware tells you whether that kernel is correct there.
+
+---
+
 ## Patch Stack (`patches/`, applied in order on `llama.cpp b12845`)
 
 | # | Patch | Summary |
@@ -34,6 +52,7 @@ Qloth.cpp is a clean, surgical patch stack on top of [`llama.cpp b12845`](https:
 | 7 | `qloth_speed_opt.patch` | Decode-path latency reductions, MTP budget alignment, and host-overhead cuts |
 | 8 | `qloth_parallel_opt.patch` | High-concurrency slot scheduling, prefix-cache reuse, and `QLOTH_SPEC_BATCH_BUDGET` |
 | 9 | `qloth_vram_breakthrough.patch` | On-the-fly `Q4_0`/`Q8_0` `DKQ=640` FlashAttention MMA, CUDA VMM Elastic KV × MoE Pool, Real-Time VRAM Governor, and Router-First MoE dispatch |
+| 10 | `qloth_multi_backend.patch` | `DKQ=640` FlashAttention for Metal, ROCm and SYCL; CUDA-only hooks looked up through the backend registry so every backend builds and falls back to static KV; fixes an abort on CUDA when `k_eq_v` layers are left on the CPU (`-ngl` below the layer count) |
 
 ---
 
@@ -52,9 +71,9 @@ Architecture and design notes (Gemma 4 `k_eq_v` KV compression & engine stack) a
 
 ## Quick Start
 
-### 1. Build (No System CUDA Toolkit Required)
+### 1. Build
 
-`scripts/build.sh` bootstraps a temporary `micromamba` toolchain (`nvcc 12.8` + `gcc 13`), clones `llama.cpp b12845`, applies all 9 patches, builds CUDA targets, bundles runtime libraries with `$ORIGIN` RPATH, and runs `test-backend-ops`.
+`scripts/build.sh` clones `llama.cpp b12845`, applies all 10 patches, builds the chosen backend and runs `test-backend-ops`. The CUDA build needs no system toolkit: it bootstraps a temporary `micromamba` environment (`nvcc 12.8` + `gcc 13`) and bundles the runtime libraries.
 
 ```bash
 # RTX 3060 / 30xx (sm_86) -> ./bin/qloth-engine-b12845
@@ -62,7 +81,16 @@ CUDA_ARCH=86 bash scripts/build.sh
 
 # RTX 40xx / L4 (sm_89)
 CUDA_ARCH=89 bash scripts/build.sh
+
+# Other hardware -> ./bin/qloth-engine-b12845-<backend>
+BACKEND=vulkan bash scripts/build.sh   # any GPU
+BACKEND=rocm   bash scripts/build.sh   # AMD (HIP_ARCH=gfx1100 to cross-build)
+BACKEND=sycl   bash scripts/build.sh   # Intel (source oneAPI setvars.sh first)
+BACKEND=metal  bash scripts/build.sh   # Apple Silicon
+BACKEND=mlx    bash scripts/build.sh   # Apple Silicon, MLX runtime (see mlx/README.md)
 ```
+
+Without `BACKEND`, the script builds `cuda` (`metal` on macOS).
 
 ### 2. Launch the Auto-Scale OpenAI-Compatible Server
 
@@ -85,6 +113,8 @@ bash scripts/serve.sh \
   --game
 ```
 
+`serve.sh` uses the engine it finds in `bin/`; pass `--backend vulkan` (etc.) to choose. Off CUDA it starts with a static KV cache and lets llama.cpp's `--fit` place layers, `--elastic` is an error and `--game` is ignored.
+
 ### 3. Prune an Official Gemma 4 MTP Drafter (Optional)
 
 Pre-pruned `mtp-gemma-4-26B-A4B-it-Q8_0-vp48k.gguf` (220 MB) is provided alongside [`twinfox-productions/Qloth-1-Aleph-GGUF`](https://huggingface.co/twinfox-productions/Qloth-1-Aleph-GGUF). To prune your own:
@@ -96,6 +126,8 @@ python3 tools/prune_mtp_drafter.py --help
 ---
 
 ## Key Environment Variables
+
+`QLOTH_ELASTIC_*` and `QLOTH_VRAM_GOVERNOR` apply to CUDA only.
 
 | Variable | Default (Elastic) | Purpose |
 |---|---:|---|
@@ -114,11 +146,12 @@ python3 tools/prune_mtp_drafter.py --help
 
 ```text
 Qloth.cpp/
-├── patches/                 # 9 surgical patches against llama.cpp b12845
+├── patches/                 # 10 surgical patches against llama.cpp b12845
 ├── scripts/
-│   ├── build.sh             # Self-contained CUDA build + kernel verification
+│   ├── build.sh             # Build for one backend + kernel verification
 │   ├── serve.sh             # Auto-Scale Elastic VMM / static server launcher
 │   └── validate_serve.py    # End-to-end latency & peak VRAM validator
+├── mlx/                     # MLX runtime: k_eq_v KV compression on top of mlx-lm
 ├── tools/
 │   ├── prune_mtp_drafter.py # Offline MTP drafter vocabulary pruner (262k -> 48k/64k)
 │   ├── keqv_logit_parity.cpp
