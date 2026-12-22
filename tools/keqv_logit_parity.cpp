@@ -1,7 +1,9 @@
 // qloth k_eq_v logit parity harness (CPU or GPU, whatever backend libllama was built with).
 // Runs the same chat-framed token sequence through the model under configs A and B in one process, prefilling
 // n_prefill tokens in one batch and decoding the rest one token at a time (both cache paths), and compares the logits
-// at the last 64 prefill positions and every decoded position: max |dlogit|, mean/max KL(A || B), top-1 agreement.
+// at the last 64 prefill positions (PARITY_EVAL_PREFILL) and every decoded position: max |dlogit|, mean/max KL(A || B),
+// top-1 agreement, and the mean NLL of the text under A and B. On low-bit MoE models tiny rounding differences change the
+// expert routing, so the KL between two stock configs is already large there: compare the NLL.
 // A config is "keqv:fa:kv", e.g. 0:0:f32 (stock, no FA, fp32 KV = high-precision reference), 1:1:f16, 1:1:q8_0.
 // PARITY_TEXT_FILE=<file> replaces the built-in text (long-context runs: n_prefill up to the text length).
 //
@@ -37,7 +39,8 @@ static const char * TEXT =
     "            if k == key:\n                b[i] = (key, value)\n                return\n        b.append((key, value))\n```\n"
     "For example, with 8 buckets, the integers 3 and 11 collide because 3 % 8 == 11 % 8 == 3.";
 
-static const int N_EVAL_PREFILL = 64; // logits compared at the last positions of the prefill
+// logits compared at the last positions of the prefill
+static const int N_EVAL_PREFILL = getenv("PARITY_EVAL_PREFILL") ? atoi(getenv("PARITY_EVAL_PREFILL")) : 64;
 
 struct run_out {
     std::vector<std::vector<float>> logits;
@@ -146,7 +149,11 @@ static cfg parse_cfg(const char * s) {
     sscanf(s, "%d:%d:%15s", &keqv, &fa, kv);
     c.keqv = keqv != 0;
     c.fa   = fa != 0;
-    c.kv   = strcmp(kv, "f32") == 0 ? GGML_TYPE_F32 : strcmp(kv, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    if      (strcmp(kv, "f32")  == 0) { c.kv = GGML_TYPE_F32;  }
+    else if (strcmp(kv, "f16")  == 0) { c.kv = GGML_TYPE_F16;  }
+    else if (strcmp(kv, "q8_0") == 0) { c.kv = GGML_TYPE_Q8_0; }
+    else if (strcmp(kv, "q4_0") == 0) { c.kv = GGML_TYPE_Q4_0; }
+    else { fprintf(stderr, "unknown KV type %s\n", kv); exit(1); }
     c.str  = s;
     return c;
 }
@@ -175,11 +182,20 @@ int main(int argc, char ** argv) {
 
     const int n = a.logits.size();
     double max_dl = 0, kl_sum = 0, kl_max = 0, kl_sum_dec = 0;
-    int top1 = 0, n_dec = 0;
+    int top1 = 0, n_dec = 0, n_nll = 0;
+    double nll_a = 0, nll_b = 0, nll_d2 = 0;
+    const int i_text = std::min<int>(toks.size(), n_prefill + n_decode) - n; // text position of the first compared logits
     std::vector<double> la, lb;
     for (int i = 0; i < n; ++i) {
         log_softmax(a.logits[i], la);
         log_softmax(b.logits[i], lb);
+        if (i + 1 < n) {
+            const llama_token next = toks[i_text + i + 1];
+            nll_a -= la[next];
+            nll_b -= lb[next];
+            nll_d2 += (la[next] - lb[next]) * (la[next] - lb[next]);
+            n_nll++;
+        }
         double kl = 0;
         for (size_t j = 0; j < la.size(); ++j) {
             kl += std::exp(la[j]) * (la[j] - lb[j]);
@@ -193,9 +209,10 @@ int main(int argc, char ** argv) {
         top1 += ia == ib;
     }
     printf("{\"A\": \"%s\", \"B\": \"%s\", \"n_compared\": %d, \"n_prefill\": %d, \"n_decode\": %d, "
-           "\"max_abs_dlogit\": %.6g, \"kld_mean\": %.6g, \"kld_mean_decode\": %.6g, \"kld_max\": %.6g, \"top1_agree\": %.6f, "
+           "\"nll_A\": %.5f, \"nll_B\": %.5f, \"nll_diff_stderr\": %.5f, \"max_abs_dlogit\": %.6g, \"kld_mean\": %.6g, \"kld_mean_decode\": %.6g, \"kld_max\": %.6g, \"top1_agree\": %.6f, "
            "\"t_A_s\": %.2f, \"t_B_s\": %.2f}\n",
-           ca.str.c_str(), cb.str.c_str(), n, n_prefill, n_dec, max_dl, kl_sum / n, n_dec ? kl_sum_dec / n_dec : 0.0, kl_max,
+           ca.str.c_str(), cb.str.c_str(), n, n_prefill, n_dec, nll_a / n_nll, nll_b / n_nll,
+           std::sqrt(std::max(0.0, nll_d2 / n_nll - std::pow((nll_a - nll_b) / n_nll, 2)) / n_nll), max_dl, kl_sum / n, n_dec ? kl_sum_dec / n_dec : 0.0, kl_max,
            (double) top1 / n, a.t_s, b.t_s);
     llama_backend_free();
     return 0;

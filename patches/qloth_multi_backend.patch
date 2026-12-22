@@ -1,0 +1,723 @@
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index 42b488a..542b2f7 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -54,6 +54,10 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
+             GGML_ASSERT(V->ne[0] == 512);
+             ggml_cuda_flash_attn_ext_tile_case<576, 512, type_K, type_V>(ctx, dst);
+         } break;
++        case 640: {
++            GGML_ASSERT(V->ne[0] == 512);
++            ggml_cuda_flash_attn_ext_tile_case<640, 512, type_K, type_V>(ctx, dst);
++        } break;
+         default:
+             GGML_ABORT("Unsupported head size");
+     }
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 2b96255..72f693a 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -84,6 +84,10 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512,  8, 256, 2,  64,  64)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  64,  64)
+ 
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 2,  64,  64)
++
+     return 0;
+ }
+ 
+@@ -153,6 +157,10 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512,  8, 256, 2,  32,  64)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  32,  64)
+ 
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  32,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  32,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 2,  32,  32)
++
+     return 0;
+ }
+ 
+@@ -231,6 +239,11 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  64,  64)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 32, 512, 1, 128,  64)
+ 
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 32, 512, 1,  64,  64)
++
+     return 0;
+ }
+ 
+@@ -309,6 +322,11 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 4,  64,  64)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE(576, 512, 32, 256, 2, 128,  64)
+ 
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 4,  64,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(640, 512, 32, 256, 2,  64,  64)
++
+     return 0;
+ }
+ 
+@@ -1217,6 +1235,17 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++    if constexpr (DKQ == 640) {
++        if (use_gqa_opt && gqa_ratio % 8 == 0) {
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
++            return;
++        }
++        if (use_gqa_opt && gqa_ratio % 4 == 0) {
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
++            return;
++        }
++    }
++
+     if constexpr (DKQ == 192) {
+         // MiMo-V2.5 / V2.5-Pro / V2-Flash: gqa_ratio is 8 (SWA) or 16 (full attn)
+         if (use_gqa_opt && gqa_ratio % 16 == 0) {
+@@ -1288,3 +1317,4 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_F16, GGML_TYPE_F16);
++extern DECL_FATTN_TILE_CASE(640, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 958ce44..fa74eab 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -723,10 +723,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+             }
+             break;
+         case 640: {
+-            // qloth k_eq_v: MMA kernel only (NVIDIA Turing+), V must be the prefix view of K
++            // qloth k_eq_v: NVIDIA Turing+ uses MMA (V_is_K_view + GQA%8); ROCm/HIP & Pascal/Volta use TILE (GQA%4)
+             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+-            if (V->ne[0] != 512 || !V_is_K_view || !gqa_opt_applies || gqa_ratio % 8 != 0 ||
+-                    !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {
++            if (V->ne[0] != 512 || !gqa_opt_applies) {
++                return BEST_FATTN_KERNEL_NONE;
++            }
++            if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
++                if (!V_is_K_view || gqa_ratio % 8 != 0) {
++                    return BEST_FATTN_KERNEL_NONE;
++                }
++            } else if (gqa_ratio % 4 != 0) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+         } break;
+@@ -805,6 +811,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
++    // qloth k_eq_v (DKQ=640, DV=512): non-Turing GPUs (AMD ROCm/HIP, NVIDIA Pascal/Volta) use the tile kernel
++    if (Q->ne[0] == 640) {
++        return BEST_FATTN_KERNEL_TILE;
++    }
++
+     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+ 
+     // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
+@@ -922,5 +933,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+-    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
++    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
++    // qloth k_eq_v: the MMA kernel reads V through K. A KV cache in host memory is copied to the device as separate
++    // K and V tensors, so leave the layers that are not offloaded to the CPU.
++    const ggml_tensor * K = dst->src[1];
++    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && K->ne[0] == 640 && K->view_src && K->view_src->buffer &&
++            ggml_backend_buffer_is_host(K->view_src->buffer)) {
++        return false;
++    }
++    return kernel != BEST_FATTN_KERNEL_NONE;
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3981e33..57fb509 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1547,7 +1547,13 @@ int ggml_backend_cuda_device_from_buft(ggml_backend_buffer_type_t buft) {
+         return -1;
+     }
+     ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+-    return ctx->device;
++    // callers place elastic (VMM) buffers on the returned device: without VMM they must use regular allocations
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
++    return ggml_cuda_info().devices[ctx->device].vmm ? ctx->device : -1;
++#else
++    GGML_UNUSED(ctx);
++    return -1;
++#endif
+ }
+ 
+ ggml_backend_buffer_t ggml_backend_cuda_vmm_alloc_buffer(int device, size_t virtual_size, size_t initial_commit_size, size_t chunk_size) {
+@@ -5184,6 +5190,30 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_device_from_buft") == 0) {
++        return (void *)ggml_backend_cuda_device_from_buft;
++    }
++    if (strcmp(name, "ggml_backend_cuda_vmm_alloc_buffer") == 0) {
++        return (void *)ggml_backend_cuda_vmm_alloc_buffer;
++    }
++    if (strcmp(name, "ggml_backend_cuda_vmm_is_vmm") == 0) {
++        return (void *)ggml_backend_cuda_vmm_is_vmm;
++    }
++    if (strcmp(name, "ggml_backend_cuda_vmm_ensure_committed") == 0) {
++        return (void *)ggml_backend_cuda_vmm_ensure_committed;
++    }
++    if (strcmp(name, "ggml_backend_cuda_vmm_shrink") == 0) {
++        return (void *)ggml_backend_cuda_vmm_shrink;
++    }
++    if (strcmp(name, "ggml_backend_cuda_vmm_committed_size") == 0) {
++        return (void *)ggml_backend_cuda_vmm_committed_size;
++    }
++    if (strcmp(name, "ggml_backend_cuda_moe_set_tensor_async") == 0) {
++        return (void *)ggml_backend_cuda_moe_set_tensor_async;
++    }
++    if (strcmp(name, "ggml_backend_cuda_moe_copy_mark_done") == 0) {
++        return (void *)ggml_backend_cuda_moe_copy_mark_done;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-f16-f16-dkq640-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-f16-f16-dkq640-dv512.cu
+new file mode 100644
+index 0000000..af36ee6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-f16-f16-dkq640-dv512.cu
+@@ -0,0 +1,5 @@
++// qloth k_eq_v (Gemma 4 global layers, DKQ=640, DV=512) tile FlashAttention for ROCm/HIP & non-Turing CUDA.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(640, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index f7f05b6..9168dce 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1801,7 +1801,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 op->src[0]->ne[0] != 256 &&
+                 op->src[0]->ne[0] != 320 &&
+                 op->src[0]->ne[0] != 512 &&
+-                op->src[0]->ne[0] != 576) {
++                op->src[0]->ne[0] != 576 &&
++                op->src[0]->ne[0] != 640) {
+                 return false;
+             }
+             // the kernels exist for K == V and for these K > V pairs only
+@@ -1810,7 +1811,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                 !(op->src[1]->ne[0] == 128 && op->src[2]->ne[0] ==  96) &&
+                 !(op->src[1]->ne[0] == 192 && op->src[2]->ne[0] == 128) &&
+                 !(op->src[1]->ne[0] == 320 && op->src[2]->ne[0] == 256) &&
+-                !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
++                !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512) &&
++                !(op->src[1]->ne[0] == 640 && op->src[2]->ne[0] == 512)) {
+                 return false;
+             }
+             if (op->src[1]->type != op->src[2]->type) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 81b6237..ab77dff 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3332,7 +3332,8 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
+                           (dk == 192 && dv == 128) ||
+                           (dk == 256 && dv == 256) ||
+                           (dk == 512 && dv == 512) ||
+-                          (dk == 576 && dv == 512);
++                          (dk == 576 && dv == 512) ||
++                          (dk == 640 && dv == 512);
+ 
+     if (!dk_dv_ok) {
+         return false;
+@@ -3400,7 +3401,8 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op)
+                           (dk == 256 && dv == 256) ||
+                           (dk == 320 && dv == 256) ||
+                           (dk == 512 && dv == 512) ||
+-                          (dk == 576 && dv == 512);
++                          (dk == 576 && dv == 512) ||
++                          (dk == 640 && dv == 512);
+ 
+     if (!dk_dv_ok) {
+         return 0;
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+index 0fe5027..06a24d8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -61,6 +61,9 @@ int fa_vec_baseline_ne(int dk, int dv) {
+     if (dk == 576 && dv == 512) {
+         return 2;
+     }
++    if (dk == 640 && dv == 512) {
++        return 2;
++    }
+     return 4;  // template default
+ }
+ 
+diff --git a/ggml/src/ggml-metal/kernels/fa_f16.metal b/ggml/src/ggml-metal/kernels/fa_f16.metal
+index 616b937..5d4f6d7 100644
+--- a/ggml/src/ggml-metal/kernels/fa_f16.metal
++++ b/ggml/src/ggml-metal/kernels/fa_f16.metal
+@@ -48,6 +48,7 @@ template [[host_name("kernel_flash_attn_ext_f16_dk256_dv256")]]  kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_f16_dk320_dv256")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  320, 256>;
+ template [[host_name("kernel_flash_attn_ext_f16_dk512_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  512, 512>;
+ template [[host_name("kernel_flash_attn_ext_f16_dk576_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  576, 512>;
++template [[host_name("kernel_flash_attn_ext_f16_dk640_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  640, 512>;
+ 
+ #if defined(GGML_METAL_HAS_BF16)
+ template [[host_name("kernel_flash_attn_ext_bf16_dk32_dv32"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_BF, bfloat4x4,  1, dequantize_bf16, bfloat4x4,  1, dequantize_bf16, 32,  32>;
+@@ -67,6 +68,7 @@ template [[host_name("kernel_flash_attn_ext_bf16_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_bf16_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_BF, bfloat4x4,  1, dequantize_bf16, bfloat4x4,  1, dequantize_bf16, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_bf16_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_BF, bfloat4x4,  1, dequantize_bf16, bfloat4x4,  1, dequantize_bf16, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_bf16_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_BF, bfloat4x4,  1, dequantize_bf16, bfloat4x4,  1, dequantize_bf16, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_bf16_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_BF, bfloat4x4,  1, dequantize_bf16, bfloat4x4,  1, dequantize_bf16, 640, 512>;
+ #endif
+ 
+ #undef FA_TYPES
+diff --git a/ggml/src/ggml-metal/kernels/fa_f32.metal b/ggml/src/ggml-metal/kernels/fa_f32.metal
+index 15e499c..27b6206 100644
+--- a/ggml/src/ggml-metal/kernels/fa_f32.metal
++++ b/ggml/src/ggml-metal/kernels/fa_f32.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_f32_dk256_dv256")]]  kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_f32_dk320_dv256")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, float4x4,   1, dequantize_f32,  float4x4,   1, dequantize_f32,  320, 256>;
+ template [[host_name("kernel_flash_attn_ext_f32_dk512_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, float4x4,   1, dequantize_f32,  float4x4,   1, dequantize_f32,  512, 512>;
+ template [[host_name("kernel_flash_attn_ext_f32_dk576_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, float4x4,   1, dequantize_f32,  float4x4,   1, dequantize_f32,  576, 512>;
++template [[host_name("kernel_flash_attn_ext_f32_dk640_dv512")]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES_F32, float4x4,   1, dequantize_f32,  float4x4,   1, dequantize_f32,  640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_q4_0.metal b/ggml/src/ggml-metal/kernels/fa_q4_0.metal
+index 812f1f2..13f1117 100644
+--- a/ggml/src/ggml-metal/kernels/fa_q4_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_q4_0.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_q4_0_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_q4_0_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_q4_0_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_q4_0_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_q4_0_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_q4_1.metal b/ggml/src/ggml-metal/kernels/fa_q4_1.metal
+index 10f5c79..69b36ab 100644
+--- a/ggml/src/ggml-metal/kernels/fa_q4_1.metal
++++ b/ggml/src/ggml-metal/kernels/fa_q4_1.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_q4_1_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_q4_1_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_q4_1_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_q4_1_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_q4_1_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_q5_0.metal b/ggml/src/ggml-metal/kernels/fa_q5_0.metal
+index d0ce34e..65bc24d 100644
+--- a/ggml/src/ggml-metal/kernels/fa_q5_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_q5_0.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_q5_0_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_q5_0_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_0, 2, dequantize_q5_0, block_q5_0, 2, dequantize_q5_0, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_q5_0_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_0, 2, dequantize_q5_0, block_q5_0, 2, dequantize_q5_0, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_q5_0_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_0, 2, dequantize_q5_0, block_q5_0, 2, dequantize_q5_0, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_q5_0_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_0, 2, dequantize_q5_0, block_q5_0, 2, dequantize_q5_0, 640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_q5_1.metal b/ggml/src/ggml-metal/kernels/fa_q5_1.metal
+index dee7fee..2950d51 100644
+--- a/ggml/src/ggml-metal/kernels/fa_q5_1.metal
++++ b/ggml/src/ggml-metal/kernels/fa_q5_1.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_q5_1_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_q5_1_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_1, 2, dequantize_q5_1, block_q5_1, 2, dequantize_q5_1, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_q5_1_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_1, 2, dequantize_q5_1, block_q5_1, 2, dequantize_q5_1, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_q5_1_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_1, 2, dequantize_q5_1, block_q5_1, 2, dequantize_q5_1, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_q5_1_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q5_1, 2, dequantize_q5_1, block_q5_1, 2, dequantize_q5_1, 640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_q8_0.metal b/ggml/src/ggml-metal/kernels/fa_q8_0.metal
+index 52ad4fe..0464c0f 100644
+--- a/ggml/src/ggml-metal/kernels/fa_q8_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_q8_0.metal
+@@ -45,6 +45,7 @@ template [[host_name("kernel_flash_attn_ext_q8_0_dk256_dv256")]] kernel flash_at
+ template [[host_name("kernel_flash_attn_ext_q8_0_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q8_0, 2, dequantize_q8_0, block_q8_0, 2, dequantize_q8_0, 320, 256>;
+ template [[host_name("kernel_flash_attn_ext_q8_0_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q8_0, 2, dequantize_q8_0, block_q8_0, 2, dequantize_q8_0, 512, 512>;
+ template [[host_name("kernel_flash_attn_ext_q8_0_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q8_0, 2, dequantize_q8_0, block_q8_0, 2, dequantize_q8_0, 576, 512>;
++template [[host_name("kernel_flash_attn_ext_q8_0_dk640_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q8_0, 2, dequantize_q8_0, block_q8_0, 2, dequantize_q8_0, 640, 512>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_BF
+diff --git a/ggml/src/ggml-metal/kernels/fa_tensor.metal b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+index 8fba8f6..bb5c217 100644
+--- a/ggml/src/ggml-metal/kernels/fa_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+@@ -288,6 +288,7 @@ template [[host_name("kernel_flash_attn_ext_tensor_f16_dk192_dv128")]]  kernel f
+ template [[host_name("kernel_flash_attn_ext_tensor_f16_dk256_dv256")]]  kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<half, 256, 256>;
+ template [[host_name("kernel_flash_attn_ext_tensor_f16_dk512_dv512")]]  kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<half, 512, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ template [[host_name("kernel_flash_attn_ext_tensor_f16_dk576_dv512")]]  kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<half, 576, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
++template [[host_name("kernel_flash_attn_ext_tensor_f16_dk640_dv512")]]  kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<half, 640, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ 
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk64_dv64"  )]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 64,  64>;
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk128_dv128")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 128, 128>;
+@@ -295,5 +296,6 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk192_dv128")]] kernel f
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk256_dv256")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 256, 256>;
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk512_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 512, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 576, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
++template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk640_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 640, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
+ 
+ #endif // GGML_METAL_HAS_TENSOR
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_f16.metal b/ggml/src/ggml-metal/kernels/fa_vec_f16.metal
+index 94377e3..f7fd84a 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_f16.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_f16.metal
+@@ -115,13 +115,20 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk512_dv512_q4_ne4")]] kerne
+ template [[host_name("kernel_flash_attn_ext_vec_bf16_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 512, 512, 1>;
+ #endif
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_f16_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  640, 512, 4, 4>;
+ #if defined(GGML_METAL_HAS_BF16)
+ template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_bf16_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 640, 512, 2>;
+ #endif
+ 
+ #undef FA_TYPES
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_f32.metal b/ggml/src/ggml-metal/kernels/fa_vec_f32.metal
+index ebc0b47..d81e356 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_f32.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_f32.metal
+@@ -32,6 +32,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f32_dk256_dv256")]]  kernel flas
+ template [[host_name("kernel_flash_attn_ext_vec_f32_dk320_dv256")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  320, 256, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_f32_dk512_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  512, 512, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_f32_dk576_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_f32_dk640_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  640, 512, 2>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal b/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
+index 3a496f3..356d111 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
+@@ -84,11 +84,17 @@ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk512_dv512_q4_ne1")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk512_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 512, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk512_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 512, 512, 4, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 640, 512, 4, 4>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q4_1.metal b/ggml/src/ggml-metal/kernels/fa_vec_q4_1.metal
+index 5c74246..5a21fed 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q4_1.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q4_1.metal
+@@ -84,11 +84,17 @@ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk512_dv512_q4_ne1")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk512_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 512, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk512_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 512, 512, 4, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 640, 512, 4, 4>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q5_0.metal b/ggml/src/ggml-metal/kernels/fa_vec_q5_0.metal
+index 509f0f1..dc15f32 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q5_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q5_0.metal
+@@ -84,11 +84,17 @@ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk512_dv512_q4_ne1")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk512_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 512, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk512_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 512, 512, 4, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 640, 512, 4, 4>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q5_1.metal b/ggml/src/ggml-metal/kernels/fa_vec_q5_1.metal
+index 77cd813..c02c4dc 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q5_1.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q5_1.metal
+@@ -84,11 +84,17 @@ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk512_dv512_q4_ne1")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk512_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 512, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk512_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 512, 512, 4, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 640, 512, 4, 4>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q8_0.metal b/ggml/src/ggml-metal/kernels/fa_vec_q8_0.metal
+index dd789c8..5d38961 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q8_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q8_0.metal
+@@ -84,11 +84,17 @@ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk512_dv512_q4_ne1")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk512_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 512, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk512_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 512, 512, 4, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 4, 1>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512_q1_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 4, 1>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 2, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512_q2_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 2, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 4, 2>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512_q2_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 4, 2>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 2, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 576, 512, 4, 4>;
++template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk640_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 640, 512, 4, 4>;
+ 
+ #undef FA_TYPES
+ #undef FA_TYPES_F32
+diff --git a/ggml/src/ggml-sycl/fattn-tile.cpp b/ggml/src/ggml-sycl/fattn-tile.cpp
+index db03026..96f5950 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.cpp
++++ b/ggml/src/ggml-sycl/fattn-tile.cpp
+@@ -52,6 +52,10 @@ void ggml_sycl_flash_attn_ext_tile(ggml_backend_sycl_context & ctx, ggml_tensor
+             GGML_ASSERT(V->ne[0] == 512);
+             ggml_sycl_flash_attn_ext_tile_case<576, 512>(ctx, dst);
+         } break;
++        case 640: {
++            GGML_ASSERT(V->ne[0] == 512);
++            ggml_sycl_flash_attn_ext_tile_case<640, 512>(ctx, dst);
++        } break;
+         default: {
+             GGML_ABORT("Unsupported head size");
+         }
+diff --git a/ggml/src/ggml-sycl/fattn-tile.hpp b/ggml/src/ggml-sycl/fattn-tile.hpp
+index efd7fdc..ccc1620 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.hpp
++++ b/ggml/src/ggml-sycl/fattn-tile.hpp
+@@ -78,6 +78,11 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp16(const int DKQ, co
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  64,  64)
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512, 32, 256, 2,  64,  64)
+ 
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  64,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  64,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 2,  64,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512, 32, 256, 2,  64,  64)
++
+     return 0;
+ }
+ 
+@@ -140,6 +145,10 @@ static constexpr uint32_t ggml_sycl_fattn_tile_get_config_fp32(const int DKQ, co
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512,  8, 256, 2,  32,  64)
+     GGML_SYCL_FATTN_TILE_CONFIG_CASE(576, 512, 16, 256, 2,  32,  64)
+ 
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512,  4, 128, 2,  32,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512,  8, 256, 2,  32,  64)
++    GGML_SYCL_FATTN_TILE_CONFIG_CASE(640, 512, 16, 256, 2,  32,  64)
++
+     return 0;
+ }
+ 
+@@ -1260,4 +1269,5 @@ extern DECL_FATTN_TILE_CASE(128, 128);
+ extern DECL_FATTN_TILE_CASE(256, 256);
+ extern DECL_FATTN_TILE_CASE(512, 512);
+ extern DECL_FATTN_TILE_CASE(576, 512);
++extern DECL_FATTN_TILE_CASE(640, 512);
+ 
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 06413da..b1ce635 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -209,12 +209,17 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+             }
+             break;
+         case 576:
++        case 640:
+             if (V->ne[0] != 512) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+             if (!gqa_opt_applies) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
++            // qloth k_eq_v: ncols2 = 4 and 8 only, the fp32 kernel has no config for 16
++            if (K->ne[0] == 640 && (gqa_ratio % 4 != 0 || gqa_ratio % 16 == 0)) {
++                return BEST_FATTN_KERNEL_NONE;
++            }
+             break;
+         default:
+             return BEST_FATTN_KERNEL_NONE;
+diff --git a/ggml/src/ggml-sycl/template-instances/fattn-tile-instance-dkq640-dv512.cpp b/ggml/src/ggml-sycl/template-instances/fattn-tile-instance-dkq640-dv512.cpp
+new file mode 100644
+index 0000000..a0df36f
+--- /dev/null
++++ b/ggml/src/ggml-sycl/template-instances/fattn-tile-instance-dkq640-dv512.cpp
+@@ -0,0 +1,5 @@
++// qloth k_eq_v (Gemma 4 global layers, DKQ=640, DV=512) tile FlashAttention for Intel SYCL.
++
++#include "../fattn-tile.hpp"
++
++DECL_FATTN_TILE_CASE(640, 512);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7535083..c076f5c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -646,13 +646,26 @@ llama_context::llama_context(
+                     ? (size_t) std::max(0L, std::strtol(margin_env, nullptr, 10))
+                     : 1024ULL;
+                 // Reserve compute buffers (base + mask + quantized KV dequant scratch) + optional MTP drafter.
++                // CUDA (Turing+) and Vulkan run quantized Q4_0/Q8_0 FA without scratch, Metal/ROCm/SYCL reserve an F16 copy of K.
++                bool gpu_has_native_quant_fa = false;
++                for (auto & backend : backends) {
++                    ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++                    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                    if (!reg) {
++                        continue; // f.ex. the meta device of --split-mode tensor
++                    }
++                    const char * bname = ggml_backend_reg_name(reg);
++                    if (strcmp(bname, "CUDA") == 0 || strcmp(bname, "Vulkan") == 0) {
++                        gpu_has_native_quant_fa = true;
++                    }
++                }
+                 size_t kv_dequant_mib = 0;
+                 if (ggml_is_quantized(params.type_k)) {
+                     size_t max_row_bytes = 0;
+                     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                         if (!hparams.is_swa(il) && hparams.has_kv(il)) {
+                             // qloth on-the-fly Q4_0/Q8_0 FlashAttention for k_eq_v hsk=640 uses 0-byte F16 dequant scratch
+-                            const bool native_quant_fa = cparams.flash_attn && hparams.is_keqv(il) &&
++                            const bool native_quant_fa = gpu_has_native_quant_fa && cparams.flash_attn && hparams.is_keqv(il) &&
+                                 hparams.n_embd_head_k_cache(il) == 640 &&
+                                 (params.type_k == GGML_TYPE_Q4_0 || params.type_k == GGML_TYPE_Q8_0);
+                             if (native_quant_fa) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index db89c5e..c45f5eb 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -12,9 +12,6 @@
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
+-#if !defined(_WIN32)
+-#include <dlfcn.h>
+-#endif
+ 
+ namespace {
+ 
+@@ -31,14 +28,21 @@ struct qloth_kv_vmm_hooks {
+     vmm_shrink_fn    vmm_shrink    = nullptr;
+     vmm_committed_fn vmm_committed = nullptr;
+ 
++    static void * find_proc(const char * name) {
++        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
++            if (void * fn = ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), name)) {
++                return fn;
++            }
++        }
++        return nullptr;
++    }
++
+     qloth_kv_vmm_hooks() {
+-#if !defined(_WIN32)
+-        dev_from_buft = (dev_from_buft_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_device_from_buft");
+-        vmm_alloc     = (vmm_alloc_fn)     dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_alloc_buffer");
+-        vmm_ensure    = (vmm_ensure_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_ensure_committed");
+-        vmm_shrink    = (vmm_shrink_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_shrink");
+-        vmm_committed = (vmm_committed_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_committed_size");
+-#endif
++        dev_from_buft = (dev_from_buft_fn) find_proc("ggml_backend_cuda_device_from_buft");
++        vmm_alloc     = (vmm_alloc_fn)     find_proc("ggml_backend_cuda_vmm_alloc_buffer");
++        vmm_ensure    = (vmm_ensure_fn)    find_proc("ggml_backend_cuda_vmm_ensure_committed");
++        vmm_shrink    = (vmm_shrink_fn)    find_proc("ggml_backend_cuda_vmm_shrink");
++        vmm_committed = (vmm_committed_fn) find_proc("ggml_backend_cuda_vmm_committed_size");
+     }
+ };
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 2c443c3..e280d41 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -16,9 +16,6 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <vector>
+-#if !defined(_WIN32)
+-#include <dlfcn.h>
+-#endif
+ 
+ namespace {
+ 
+@@ -39,16 +36,23 @@ struct qloth_cuda_hooks {
+     moe_set_async_fn moe_set_async = nullptr;
+     moe_mark_done_fn moe_mark_done = nullptr;
+ 
++    static void * find_proc(const char * name) {
++        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
++            if (void * fn = ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), name)) {
++                return fn;
++            }
++        }
++        return nullptr;
++    }
++
+     qloth_cuda_hooks() {
+-#if !defined(_WIN32)
+-        dev_from_buft = (dev_from_buft_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_device_from_buft");
+-        vmm_alloc     = (vmm_alloc_fn)     dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_alloc_buffer");
+-        vmm_ensure    = (vmm_ensure_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_ensure_committed");
+-        vmm_shrink    = (vmm_shrink_fn)    dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_shrink");
+-        vmm_committed = (vmm_committed_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_vmm_committed_size");
+-        moe_set_async = (moe_set_async_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_moe_set_tensor_async");
+-        moe_mark_done = (moe_mark_done_fn) dlsym(RTLD_DEFAULT, "ggml_backend_cuda_moe_copy_mark_done");
+-#endif
++        dev_from_buft = (dev_from_buft_fn) find_proc("ggml_backend_cuda_device_from_buft");
++        vmm_alloc     = (vmm_alloc_fn)     find_proc("ggml_backend_cuda_vmm_alloc_buffer");
++        vmm_ensure    = (vmm_ensure_fn)    find_proc("ggml_backend_cuda_vmm_ensure_committed");
++        vmm_shrink    = (vmm_shrink_fn)    find_proc("ggml_backend_cuda_vmm_shrink");
++        vmm_committed = (vmm_committed_fn) find_proc("ggml_backend_cuda_vmm_committed_size");
++        moe_set_async = (moe_set_async_fn) find_proc("ggml_backend_cuda_moe_set_tensor_async");
++        moe_mark_done = (moe_mark_done_fn) find_proc("ggml_backend_cuda_moe_copy_mark_done");
+     }
+ };
+ 
